@@ -13,7 +13,7 @@ from web_parser.browser_access.checks import (
     AUTH_OR_RATE_LIMIT_STATUSES, raise_if_captcha, retryable_status, validate_url,
 )
 from web_parser.browser_access.models import BrowserAccessDenied, BrowserAccessError, BrowserProxyConnectionFailed
-from web_parser.browser_access.navigation import BrowserNavigation
+from web_parser.browser_access.navigation import BrowserNavigation, NavigationState
 
 
 _WILDBERRIES_JSON_FIRST_WAIT_SECONDS = 45
@@ -32,7 +32,7 @@ class WildberriesBrowserSession(BrowserNavigation):
         documents: list[object] = []
         candidate_responses: deque[Response] = deque()
         denied_json_status: int | None = None
-        document_response_seen = False
+        navigation = NavigationState()
         requested_parts = urlsplit(url)
         requested_query = parse_qs(requested_parts.query)
         search_query = requested_query.get("search", [""])[0]
@@ -65,11 +65,7 @@ class WildberriesBrowserSession(BrowserNavigation):
             )
 
         def capture(response: Response) -> None:
-            nonlocal denied_json_status, document_response_seen
-            if not document_response_seen:
-                with suppress(PlaywrightError):
-                    request = response.request
-                    document_response_seen = request.is_navigation_request() and request.frame == page.main_frame
+            nonlocal denied_json_status
             if response.status == 200 and is_product_json(response.url):
                 candidate_responses.append(response)
             elif (
@@ -100,24 +96,20 @@ class WildberriesBrowserSession(BrowserNavigation):
         page.on("response", capture)
         try:
             last_status: int | None = None
-            last_browser_error: PlaywrightError | None = None
             last_problem = "не появился JSON товаров"
             for attempt in range(1, self.attempts + 1):
                 self._begin_navigation()
-                last_browser_error = None
                 try:
-                    navigation_response = self._navigate(page, url, wait_until="domcontentloaded")
+                    navigation_response = self._navigate(page, url, wait_until="domcontentloaded", state=navigation)
                 except (PlaywrightError, BrowserProxyConnectionFailed) as error:
                     read_candidates()
                     if documents:
                         return documents[-1]
                     if isinstance(error, BrowserProxyConnectionFailed):
                         raise
-                    last_browser_error = error
                     last_problem = f"ошибка браузера: {self._safe_error(error)}"
                     continue
                 if navigation_response is not None:
-                    document_response_seen = True
                     self._check_access_response(page, navigation_response.status)
                 read_candidates()
                 if documents:
@@ -159,8 +151,7 @@ class WildberriesBrowserSession(BrowserNavigation):
                 raise BrowserAccessDenied(
                     last_status, "в браузере не появился JSON товаров Wildberries.",
                 )
-            if last_browser_error is not None and not document_response_seen:
-                self._check_http_proxy_after_reset(last_browser_error)
+            self._check_http_proxy_after_reset(navigation)
             raise BrowserAccessError(
                 f"В открытой выдаче Wildberries {last_problem}. Попыток: {self.attempts}."
             )

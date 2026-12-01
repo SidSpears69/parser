@@ -77,7 +77,7 @@ class BrowserNavigationTests(BrowserAccessTestCase):
                     with self.assertRaises(BrowserProxyConnectionFailed):
                         getattr(access, method)(url)
                 self.page.goto.assert_called_once()
-        self.assertEqual(self.page.remove_listener.call_count, 3)
+        self.assertCountEqual(self.page.on.call_args_list, self.page.remove_listener.call_args_list)
 
     def test_ozon_navigation_failure_reports_document_status(self):
         def navigate(*_args, **_kwargs):
@@ -224,6 +224,41 @@ class BrowserNavigationTests(BrowserAccessTestCase):
                 access.fetch(OZON_URL)
         self.page.goto.assert_called_once()
         self.sleep.assert_not_called()
+
+    def test_reset_without_a_document_checks_http_proxy_after_retries(self):
+        proxy = {"server": "http://proxy.example:8080"}
+        for url in (OZON_URL, YANDEX_URL):
+            self.page.goto.reset_mock()
+            self.page.goto.side_effect = PlaywrightError(f": net::ERR_CONNECTION_RESET at {url}")
+            with (
+                self.subTest(url=url),
+                patch("web_parser.browser_access.navigation.http_proxy_gateway_status", return_value=502) as probe,
+                self.access(proxy=proxy, strict_access=True) as access,
+            ):
+                with self.assertRaisesRegex(BrowserProxyConnectionFailed, "HTTP 502"):
+                    access.fetch(url)
+                self.assertEqual(self.page.goto.call_count, 3)
+                probe.assert_called_once_with(proxy)
+
+    def test_reset_keeps_proxy_when_an_earlier_attempt_received_a_document(self):
+        request = Mock(frame=self.page.main_frame)
+        request.is_navigation_request.return_value = True
+
+        def navigate(*_args, **_kwargs):
+            if self.page.goto.call_count == 1:
+                listener = self.page.on.call_args.args[1]
+                listener(Mock(status=403, url=OZON_URL, request=request))
+            raise PlaywrightError(f"Page.goto: net::ERR_CONNECTION_RESET at {OZON_URL}")
+
+        self.page.goto.side_effect = navigate
+        proxy = {"server": "http://proxy.example:8080"}
+        with (
+            patch("web_parser.browser_access.navigation.http_proxy_gateway_status") as probe,
+            self.access(attempts=2, proxy=proxy, strict_access=True) as access,
+        ):
+            with self.assertRaisesRegex(BrowserFetchFailed, "ERR_CONNECTION_RESET"):
+                access.fetch(OZON_URL)
+        probe.assert_not_called()
 
     def test_ambiguous_tunnel_error_does_not_flag_proxy_connection_failure(self):
         self.page.goto.side_effect = PlaywrightError(

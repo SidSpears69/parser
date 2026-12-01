@@ -13,6 +13,7 @@ from web_parser.browser_access.models import (
     BrowserAccessCancelled, BrowserAccessDenied, BrowserAccessError, BrowserCaptchaDenied, BrowserFetchFailed,
     PageSnapshot, YandexCaptchaDenied,
 )
+from web_parser.browser_access.navigation import NavigationState
 from web_parser.browser_access.wildberries import WildberriesBrowserSession
 from web_parser.captcha_service import CaptchaServiceCancelled, CaptchaServiceError
 from web_parser.yandex_captcha import solve_yandex_captcha
@@ -51,6 +52,7 @@ class BrowserPageAccess(WildberriesBrowserSession):
         yandex_market = is_yandex_market_url(url)
         yandex_search = yandex_market and urlsplit(url).path.lower().startswith("/search")
         last_problem = "ответ отсутствует"
+        navigation = NavigationState()
         attempt = 0
         captcha_solved: bool | None = None
         last_captcha_error: YandexCaptchaDenied | None = None
@@ -60,7 +62,9 @@ class BrowserPageAccess(WildberriesBrowserSession):
             try:
                 previous_url = page.url if yandex_market else ""
                 try:
-                    response = self._navigate(page, url, wait_until="domcontentloaded" if yandex_market else "load")
+                    response = self._navigate(
+                        page, url, wait_until="domcontentloaded" if yandex_market else "load", state=navigation,
+                    )
                 except PlaywrightError:
                     self._check_cancelled()
                     if yandex_market:
@@ -193,6 +197,7 @@ class BrowserPageAccess(WildberriesBrowserSession):
                 f"{last_captcha_error} Попыток: {attempt}. Страница недоступна.",
             )
             raise last_captcha_error
+        self._check_http_proxy_after_reset(navigation)
         raise BrowserFetchFailed(
             f"Не удалось получить страницу {url}. Попыток: {max_attempts}; {last_problem}."
         )

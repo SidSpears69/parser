@@ -1,6 +1,7 @@
 """Navigation and error handling shared by marketplace page loaders."""
 
 from contextlib import suppress
+from dataclasses import dataclass
 import re
 from typing import Literal
 from urllib.parse import urlsplit
@@ -34,6 +35,14 @@ _HTTP_RESPONSE_CODE_FAILURE = "net::ERR_HTTP_RESPONSE_CODE_FAILURE"
 _PROXY_CONNECT_TIMEOUT_SECONDS = 2
 
 
+@dataclass(slots=True)
+class NavigationState:
+    """Record document responses and the last navigation error for one URL."""
+
+    document_response_seen: bool = False
+    error: PlaywrightError | None = None
+
+
 class BrowserNavigation(BrowserSession):
     """Navigate the current tab while preserving its proxy and session state."""
 
@@ -45,9 +54,10 @@ class BrowserNavigation(BrowserSession):
         self._navigated_once = True
 
     def _navigate(
-        self, page: Page, url: str, *, wait_until: Literal["domcontentloaded", "load"],
+        self, page: Page, url: str, *, wait_until: Literal["domcontentloaded", "load"], state: NavigationState,
     ) -> Response | None:
-        observe_status = is_ozon_url(url)
+        ozon = is_ozon_url(url)
+        observe_status = ozon or (self._strict_access and self.proxy is not None)
         navigation_status: int | None = None
         worker_origin: str | None = None
         worker_recovery_attempted = False
@@ -57,6 +67,9 @@ class BrowserNavigation(BrowserSession):
             request = observed_response.request
             with suppress(PlaywrightError):
                 if request.is_navigation_request() and request.frame == page.main_frame:
+                    state.document_response_seen = True
+                    if not ozon:
+                        return
                     navigation_status = observed_response.status if is_ozon_url(observed_response.url) else None
                     parts = urlsplit(observed_response.url)
                     worker_origin = (
@@ -69,9 +82,11 @@ class BrowserNavigation(BrowserSession):
             page.on("response", capture_status)
         try:
             while True:
+                state.error = None
                 try:
                     response = page.goto(url, wait_until=wait_until, timeout=_NAVIGATION_TIMEOUT_MS)
                 except PlaywrightError as error:
+                    state.error = error
                     self._check_browser_interruption(error)
                     if self._proxy_connection_failed(error):
                         self._check_cancelled()
@@ -100,6 +115,8 @@ class BrowserNavigation(BrowserSession):
                             raise PlaywrightError(message) from error
                         raise BrowserFetchFailed(message) from error
                     raise
+                if response is not None:
+                    state.document_response_seen = True
                 if (response is not None and response.status == 407 and worker_origin
                         and not worker_recovery_attempted and self._strict_access):
                     worker_recovery_attempted = True
@@ -163,8 +180,12 @@ class BrowserNavigation(BrowserSession):
         if path in ("/login", "/signin", "/sign-in", "/auth/login"):
             raise BrowserLoginRequired(status, "страница перенаправила на вход в аккаунт.")
 
-    def _check_http_proxy_after_reset(self, error: PlaywrightError) -> None:
-        if not self._strict_access or self.proxy is None or not _CONNECTION_RESET_ERROR.match(str(error)):
+    def _check_http_proxy_after_reset(self, state: NavigationState) -> None:
+        error = state.error
+        if (
+            state.document_response_seen or error is None or not self._strict_access or self.proxy is None
+            or not _CONNECTION_RESET_ERROR.match(str(error))
+        ):
             return
         self._check_cancelled()
         status = http_proxy_gateway_status(self.proxy)
