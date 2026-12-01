@@ -101,6 +101,15 @@ _EXTRACT_CARDS = """(selectors) => {
 }"""
 _EMPTY_CHECK = """() => /ничего не найдено|ничего не нашлось|по вашему запросу ничего/i
     .test(document.body?.innerText || '')"""
+_VISIBLE_PRODUCT_LINKS_CHECK = """() => {
+    const links = document.querySelectorAll(
+        ':is(main, [role="main"], [data-widget="tileGridDesktop"]) a[href*="/product/"]'
+    );
+    return [...links].some(link => {
+        const {width, height} = link.getBoundingClientRect();
+        return width > 0 && height > 0 && getComputedStyle(link).visibility === 'visible';
+    });
+}"""
 _MONEY = re.compile(r"(\d[\d\s\u00a0\u2009\u202f]*)(?:[,.](\d{1,2}))?\s*₽")
 _REVIEWS = re.compile(r"(\d[\d\s\u00a0\u2009\u202f]*(?:[,.]\d+)?)\s*(тыс\.)?", re.I)
 
@@ -216,7 +225,9 @@ def parse_ozon_search(
         if not raw_cards:
             if page.evaluate(_EMPTY_CHECK):
                 return ()
-            raise OzonLayoutError("В выдаче Ozon не найдены карточки товаров; проверьте селекторы выдачи.")
+            if page.evaluate(_VISIBLE_PRODUCT_LINKS_CHECK):
+                raise OzonLayoutError("Ozon показал ссылки на товары, но селекторы не нашли карточки в выдаче.")
+            raise OzonError("Выдача Ozon не загрузилась: карточки или сообщение об отсутствии товаров не появились.")
         try:
             products = parse_ozon_cards(raw_cards)
         except OzonError as error:

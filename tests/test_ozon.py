@@ -5,9 +5,11 @@ from pathlib import Path
 import unittest
 from unittest.mock import Mock, PropertyMock, patch
 
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+
 from web_parser.browser_access import BrowserCaptchaDenied, BrowserPageAccess
 from web_parser.browser_discovery import BrowserInstallation
-from web_parser.ozon import OzonError, parse_ozon_cards, parse_ozon_search
+from web_parser.ozon import OzonError, OzonLayoutError, parse_ozon_cards, parse_ozon_search
 
 
 def card(**changes: object) -> dict[str, object]:
@@ -100,6 +102,23 @@ class OzonTests(unittest.TestCase):
             parse_ozon_search(access)
 
         page.evaluate.assert_called_once()
+
+    def test_search_without_cards_or_product_links_is_a_page_failure(self):
+        page = Mock(url="https://www.ozon.ru/search/?text=test")
+        page.wait_for_function.side_effect = PlaywrightTimeoutError("waiting for cards")
+        page.evaluate.side_effect = [False, [], False, False]
+
+        with self.assertRaisesRegex(OzonError, "Выдача Ozon не загрузилась") as caught:
+            parse_ozon_search(Mock(spec=BrowserPageAccess, page=page))
+        self.assertNotIsInstance(caught.exception, OzonLayoutError)
+
+    def test_unrecognized_card_layout_with_visible_product_links_is_fatal(self):
+        page = Mock(url="https://www.ozon.ru/search/?text=test")
+        page.wait_for_function.side_effect = PlaywrightTimeoutError("waiting for cards")
+        page.evaluate.side_effect = [False, [], False, True]
+
+        with self.assertRaisesRegex(OzonLayoutError, "селекторы не нашли карточки"):
+            parse_ozon_search(Mock(spec=BrowserPageAccess, page=page))
 
 
 if __name__ == "__main__":
