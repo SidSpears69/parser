@@ -417,6 +417,63 @@ class MarketplaceRoutesTests(unittest.TestCase):
         self.assertEqual([route for url, route in self.visited if url == product.ozon_url],
                          [self.first_proxy, self.second_proxy, None])
 
+    def test_ozon_captcha_tries_proxies_then_direct_and_remembers_success(self):
+        first, second = self.links
+        for route in (self.first_proxy, self.second_proxy):
+            self.failures[first.ozon_url, route] = BrowserCaptchaDenied(403, "капча Ozon")
+
+        worker = self._walk()
+
+        self.assertEqual((worker.loaded, worker.failed), (6, 0))
+        self.assertEqual([route for url, route in self.visited if url == first.ozon_url],
+                         [self.first_proxy, self.second_proxy, None])
+        self.assertIn((second.ozon_url, None), self.visited)
+        self.assertIn((first.product_id, "Ozon", None), self.image_routes)
+
+    def test_ozon_captcha_during_parsing_switches_route(self):
+        with patch("web_parser.ui.workers.parse_ozon_search", side_effect=(
+            BrowserCaptchaDenied(None, "капча Ozon"), (), (),
+        )):
+            worker = self._walk()
+
+        self.assertEqual((worker.loaded, worker.failed), (6, 0))
+        self.assertIsNone(worker.fatal_layout)
+        self.assertEqual([route for url, route in self.visited if url == self.links[0].ozon_url],
+                         [self.first_proxy, self.second_proxy])
+        self.assertIn((self.links[1].ozon_url, self.second_proxy), self.visited)
+
+    def test_ozon_captcha_reason_is_logged_when_next_route_succeeds(self):
+        product = self.links[0]
+        self.failures[product.ozon_url, self.first_proxy] = BrowserCaptchaDenied(
+            403, "проверка браузера Ozon не завершилась за 20 секунд; выдача не появилась."
+        )
+        worker = BrowserWalkThread(
+            "sail-master.ru", BrowserInstallation("Google Chrome", Path(__file__)), (product,), 0,
+            proxy_routes=self.pool.routes_for_walk(self.slots),
+        )
+        notices = []
+        worker.browser_notice.connect(notices.append)
+
+        worker.run()
+
+        self.assertEqual((worker.loaded, worker.failed), (3, 0))
+        self.assertEqual(len(notices), 1)
+        self.assertIn("Ozon, товар 1, прокси №1", notices[0])
+        self.assertIn("HTTP 403", notices[0])
+        self.assertIn("проверка браузера Ozon не завершилась", notices[0])
+
+    def test_ozon_captcha_on_all_routes_fails_only_current_product(self):
+        first, second = self.links
+        for route in (self.first_proxy, self.second_proxy, None):
+            self.failures[first.ozon_url, route] = BrowserCaptchaDenied(403, "капча Ozon")
+
+        worker = self._walk()
+
+        self.assertEqual((worker.loaded, worker.failed), (5, 1))
+        self.assertEqual([route for url, route in self.visited if url == first.ozon_url],
+                         [self.first_proxy, self.second_proxy, None])
+        self.assertIn((second.ozon_url, self.first_proxy), self.visited)
+
 
 class WorkerProxyTests(unittest.TestCase):
     def test_ozon_parse_error_is_logged_and_next_link_is_visited(self):

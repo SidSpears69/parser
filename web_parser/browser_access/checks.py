@@ -12,8 +12,9 @@ AUTH_OR_RATE_LIMIT_STATUSES = (401, 429)
 _CAPTCHA_CHECK = """() => {
     const title = document.title || '';
     const text = (document.body?.innerText || '').slice(0, 3000).replace(/\\s+/g, ' ');
-    if (/^(?:captcha|капча)(?:\\s|$|[.!?—-])|подтвердите.*не робот|проверка.*(?:безопасности|робот)/i.test(title)
-            || /(?:подтвердите|докажите).{0,100}(?:не робот|человек)/i.test(text)
+    if (/^(?:captcha|капча)(?:\\s|$|[.!?—-])|подтвердите.*не (?:робот|бот)|проверка.*(?:безопасности|робот)/i
+            .test(title)
+            || /(?:подтвердите|докажите).{0,100}(?:не (?:робот|бот)|человек)/i.test(text)
             || /запросы.{0,100}похожи на автоматические/i.test(text)
             || /(?:введите|укажите).{0,80}символы.{0,80}(?:картинк|изображени)/i.test(text)) {
         return true;
@@ -89,6 +90,6 @@ def check_yandex_after_failed_navigation(page: Page, previous_url: str) -> None:
             raise_if_yandex_captcha(page)
 
 
-def raise_if_captcha(page: Page, status: int) -> None:
+def raise_if_captcha(page: Page, status: int | None) -> None:
     if _is_captcha_redirect(page.url) or page.evaluate(_CAPTCHA_CHECK):
         raise BrowserCaptchaDenied(status, "страница требует прохождения капчи.")

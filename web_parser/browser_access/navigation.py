@@ -45,45 +45,87 @@ class BrowserNavigation(BrowserSession):
     ) -> Response | None:
         observe_status = is_ozon_url(url)
         navigation_status: int | None = None
+        worker_origin: str | None = None
+        worker_recovery_attempted = False
 
-        def capture_status(response: Response) -> None:
-            nonlocal navigation_status
-            request = response.request
+        def capture_status(observed_response: Response) -> None:
+            nonlocal navigation_status, worker_origin
+            request = observed_response.request
             with suppress(PlaywrightError):
                 if request.is_navigation_request() and request.frame == page.main_frame:
-                    navigation_status = response.status if is_ozon_url(response.url) else None
+                    navigation_status = observed_response.status if is_ozon_url(observed_response.url) else None
+                    parts = urlsplit(observed_response.url)
+                    worker_origin = (
+                        f"{parts.scheme}://{parts.netloc}"
+                        if navigation_status == 407 and observed_response.from_service_worker is True
+                        and parts.scheme == "https" else None
+                    )
 
         if observe_status:
             page.on("response", capture_status)
         try:
-            return page.goto(url, wait_until=wait_until, timeout=_NAVIGATION_TIMEOUT_MS)
-        except PlaywrightError as error:
-            self._check_browser_interruption(error)
-            if self._proxy_connection_failed(error):
-                self._check_cancelled()
-                raise BrowserProxyConnectionFailed("Не удалось установить соединение с прокси.") from error
-            message = str(error)
-            if navigation_status == 407 and (
-                _HTTP_RESPONSE_CODE_FAILURE in message or "net::ERR_INVALID_AUTH_CREDENTIALS" in message
-            ):
-                raise BrowserProxyAuthenticationRequired() from error
-            if (
-                navigation_status is not None and 400 <= navigation_status < 600
-                and _HTTP_RESPONSE_CODE_FAILURE in message
-            ):
-                self._check_cancelled()
-                message = (
-                    f"Ozon вернул HTTP {navigation_status} для страницы, "
-                    "и браузер не смог её открыть (ERR_HTTP_RESPONSE_CODE_FAILURE)."
-                )
-                if navigation_status == 408 or navigation_status >= 500:
-                    raise PlaywrightError(message) from error
-                raise BrowserFetchFailed(message) from error
-            raise
+            while True:
+                try:
+                    response = page.goto(url, wait_until=wait_until, timeout=_NAVIGATION_TIMEOUT_MS)
+                except PlaywrightError as error:
+                    self._check_browser_interruption(error)
+                    if self._proxy_connection_failed(error):
+                        self._check_cancelled()
+                        raise BrowserProxyConnectionFailed("Не удалось установить соединение с прокси.") from error
+                    message = str(error)
+                    if navigation_status == 407 and (
+                        _HTTP_RESPONSE_CODE_FAILURE in message or "net::ERR_INVALID_AUTH_CREDENTIALS" in message
+                    ):
+                        if not worker_recovery_attempted and worker_origin and self._strict_access:
+                            worker_recovery_attempted = True
+                            if self._clear_ozon_service_worker(page, worker_origin):
+                                navigation_status, worker_origin = None, None
+                                self._begin_navigation()
+                                continue
+                        raise BrowserProxyAuthenticationRequired() from error
+                    if (
+                        navigation_status is not None and 400 <= navigation_status < 600
+                        and _HTTP_RESPONSE_CODE_FAILURE in message
+                    ):
+                        self._check_cancelled()
+                        message = (
+                            f"Ozon вернул HTTP {navigation_status} для страницы, "
+                            "и браузер не смог её открыть (ERR_HTTP_RESPONSE_CODE_FAILURE)."
+                        )
+                        if navigation_status == 408 or navigation_status >= 500:
+                            raise PlaywrightError(message) from error
+                        raise BrowserFetchFailed(message) from error
+                    raise
+                if (response is not None and response.status == 407 and worker_origin
+                        and not worker_recovery_attempted and self._strict_access):
+                    worker_recovery_attempted = True
+                    if self._clear_ozon_service_worker(page, worker_origin):
+                        navigation_status, worker_origin = None, None
+                        self._begin_navigation()
+                        continue
+                return response
         finally:
             if observe_status:
                 with suppress(PlaywrightError):
                     page.remove_listener("response", capture_status)
+
+    def _clear_ozon_service_worker(self, page: Page, origin: str) -> bool:
+        """Remove a stale Ozon worker after it returned an HTTP 407 itself."""
+        if self.installation.name != "Google Chrome":
+            return False
+        try:
+            session = page.context.new_cdp_session(page)
+            try:
+                session.send("Storage.clearDataForOrigin", {
+                    "origin": origin, "storageTypes": "service_workers",
+                })
+            finally:
+                session.detach()
+        except PlaywrightError as error:
+            self._check_browser_interruption(error)
+            return False
+        self._check_cancelled()
+        return True
 
     def _proxy_connection_failed(self, error: PlaywrightError) -> bool:
         if not self._strict_access or self.proxy is None:

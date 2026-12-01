@@ -131,6 +131,91 @@ class BrowserNavigationTests(BrowserAccessTestCase):
                 with self.assertRaisesRegex(BrowserProxyAuthenticationRequired, "HTTP 407"):
                     access.fetch(OZON_URL)
                 self.page.goto.assert_called_once()
+        self.page.context.new_cdp_session.assert_not_called()
+
+    def test_ozon_service_worker_407_is_cleared_and_retried_once(self):
+        proxy = {"server": "http://proxy.example:8080"}
+        self.page.context = self.context
+        self.page.url = OZON_URL
+        cdp = self.context.new_cdp_session.return_value
+
+        def navigate(*_args, **_kwargs):
+            if self.page.goto.call_count == 1:
+                listener = self.page.on.call_args.args[1]
+                request = Mock(frame=self.page.main_frame)
+                request.is_navigation_request.return_value = True
+                listener(Mock(url=OZON_URL, status=407, request=request, from_service_worker=True))
+                raise PlaywrightError("Page.goto: net::ERR_HTTP_RESPONSE_CODE_FAILURE")
+            return self.response
+
+        self.page.goto.side_effect = navigate
+        with self.access(proxy=proxy, strict_access=True) as access:
+            result = access.fetch(OZON_URL)
+
+        self.assertEqual(result.status, 200)
+        self.assertEqual(self.page.goto.call_count, 2)
+        cdp.send.assert_called_once_with("Storage.clearDataForOrigin", {
+            "origin": "https://www.ozon.ru", "storageTypes": "service_workers",
+        })
+        cdp.detach.assert_called_once()
+        self.sleep.assert_called_once_with(2)
+
+    def test_returned_service_worker_407_is_cleared_and_retried(self):
+        self.page.context = self.context
+        self.page.url = OZON_URL
+
+        def navigate(*_args, **_kwargs):
+            if self.page.goto.call_count == 1:
+                listener = self.page.on.call_args.args[1]
+                request = Mock(frame=self.page.main_frame)
+                request.is_navigation_request.return_value = True
+                response = Mock(url=OZON_URL, status=407, request=request, from_service_worker=True)
+                listener(response)
+                return response
+            return self.response
+
+        self.page.goto.side_effect = navigate
+        with self.access(proxy={"server": "http://proxy.example:8080"}, strict_access=True) as access:
+            result = access.fetch(OZON_URL)
+        self.assertEqual(result.status, 200)
+        self.assertEqual(self.page.goto.call_count, 2)
+        self.context.new_cdp_session.return_value.send.assert_called_once()
+
+    def test_ozon_service_worker_407_recovery_is_bounded(self):
+        self.page.context = self.context
+
+        def navigate(*_args, **_kwargs):
+            listener = self.page.on.call_args.args[1]
+            request = Mock(frame=self.page.main_frame)
+            request.is_navigation_request.return_value = True
+            listener(Mock(url=OZON_URL, status=407, request=request, from_service_worker=True))
+            raise PlaywrightError("Page.goto: net::ERR_HTTP_RESPONSE_CODE_FAILURE")
+
+        self.page.goto.side_effect = navigate
+        with self.access(proxy={"server": "http://proxy.example:8080"}, strict_access=True) as access:
+            with self.assertRaises(BrowserProxyAuthenticationRequired):
+                access.fetch(OZON_URL)
+        self.assertEqual(self.page.goto.call_count, 2)
+        self.context.new_cdp_session.return_value.send.assert_called_once()
+
+    def test_failed_service_worker_cleanup_preserves_proxy_error(self):
+        self.page.context = self.context
+        cdp = self.context.new_cdp_session.return_value
+        cdp.send.side_effect = PlaywrightError("CDP error")
+
+        def navigate(*_args, **_kwargs):
+            listener = self.page.on.call_args.args[1]
+            request = Mock(frame=self.page.main_frame)
+            request.is_navigation_request.return_value = True
+            listener(Mock(url=OZON_URL, status=407, request=request, from_service_worker=True))
+            raise PlaywrightError("Page.goto: net::ERR_HTTP_RESPONSE_CODE_FAILURE")
+
+        self.page.goto.side_effect = navigate
+        with self.access(proxy={"server": "http://proxy.example:8080"}, strict_access=True) as access:
+            with self.assertRaises(BrowserProxyAuthenticationRequired):
+                access.fetch(OZON_URL)
+        self.page.goto.assert_called_once()
+        cdp.detach.assert_called_once()
 
     def test_closed_browser_session_is_not_retried(self):
         self.page.goto.side_effect = PlaywrightError("Page.goto: Target page, context or browser has been closed.")

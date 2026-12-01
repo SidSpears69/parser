@@ -229,6 +229,9 @@ class BrowserWalkThread(QThread):
                                             break
                                     else:
                                         status = page_access.fetch(url).status
+                                        parsed_products = parse_ozon_search(
+                                            page_access, on_layout_change=report_layout_change,
+                                        )
                                 except (BrowserProxyConnectionFailed, BrowserProxyAuthenticationRequired) as error:
                                     if route == 0:
                                         raise
@@ -252,6 +255,11 @@ class BrowserWalkThread(QThread):
                                         route_error = error
                                         candidates.popleft()
                                         if candidates:
+                                            if marketplace == "Ozon" and isinstance(error, BrowserCaptchaDenied):
+                                                connection = f"прокси №{route}" if route else "прямое подключение"
+                                                self.browser_notice.emit(
+                                                    f"Ozon, товар {product.product_id}, {connection}. {error}"
+                                                )
                                             self.route_changed.emit(product.product_id, marketplace, candidates[0])
                                         continue
                                     if error.status in (401, 403, 498) or isinstance(error, BrowserLoginRequired):
@@ -263,7 +271,6 @@ class BrowserWalkThread(QThread):
                                 raise route_error
 
                             if marketplace == "Ozon":
-                                parsed_products = parse_ozon_search(page_access, on_layout_change=report_layout_change)
                                 self.ozon_results[product.product_id] = parsed_products
                                 self.ozon_parsed.emit(product.product_id, parsed_products)
                             elif marketplace == "Wildberries":

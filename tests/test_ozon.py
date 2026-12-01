@@ -3,9 +3,9 @@
 from decimal import Decimal
 from pathlib import Path
 import unittest
-from unittest.mock import PropertyMock, patch
+from unittest.mock import Mock, PropertyMock, patch
 
-from web_parser.browser_access import BrowserPageAccess
+from web_parser.browser_access import BrowserCaptchaDenied, BrowserPageAccess
 from web_parser.browser_discovery import BrowserInstallation
 from web_parser.ozon import OzonError, parse_ozon_cards, parse_ozon_search
 
@@ -74,6 +74,8 @@ class OzonTests(unittest.TestCase):
 
     def test_no_cards_is_distinct_from_empty_search(self):
         class FakePage:
+            url = "https://www.ozon.ru/search/?text=test"
+
             @staticmethod
             def wait_for_function(*_args, **_kwargs):
                 return None
@@ -88,6 +90,16 @@ class OzonTests(unittest.TestCase):
         with patch.object(BrowserPageAccess, "page", new_callable=PropertyMock) as page:
             page.return_value = FakePage()
             self.assertEqual(parse_ozon_search(access), ())
+
+    def test_captcha_appearing_while_cards_load_is_reported(self):
+        page = Mock(url="https://www.ozon.ru/search/?text=test")
+        page.evaluate.return_value = True
+        access = Mock(page=page)
+
+        with self.assertRaises(BrowserCaptchaDenied):
+            parse_ozon_search(access)
+
+        page.evaluate.assert_called_once()
 
 
 if __name__ == "__main__":

@@ -5,9 +5,8 @@ from unittest.mock import Mock, call
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 from web_parser.browser_access import (
-    BrowserAccessDenied, BrowserAccessError, BrowserCaptchaDenied, BrowserFetchFailed, YandexCaptchaDenied,
+    BrowserAccessError, BrowserCaptchaDenied, BrowserFetchFailed, YandexCaptchaDenied,
 )
-
 from .base import OZON_URL, YANDEX_URL, BrowserAccessTestCase
 
 
@@ -21,7 +20,8 @@ class BrowserPageTests(BrowserAccessTestCase):
         self.assertEqual(result.status, 403)
         self.assertEqual(result.attempts, 1)
         self.assertIn("/product/", self.page.wait_for_function.call_args.args[0])
-        self.assertTrue(self.page.wait_for_function.call_args.kwargs["arg"])
+        self.assertEqual(self.page.wait_for_function.call_args.kwargs["arg"],
+                         {"searchPage": True, "detectCaptcha": False})
         self.assertEqual(self.page.wait_for_function.call_args.kwargs["timeout"], 20_000)
         self.page.goto.assert_called_once()
 
@@ -29,10 +29,10 @@ class BrowserPageTests(BrowserAccessTestCase):
         self.page.goto.return_value = Mock(ok=False, status=403)
         self.page.wait_for_function.side_effect = PlaywrightTimeoutError("challenge persists")
         with self.access() as access:
-            with self.assertRaises(BrowserAccessDenied) as caught:
+            with self.assertRaises(BrowserCaptchaDenied) as caught:
                 access.fetch(OZON_URL)
         self.assertEqual(caught.exception.status, 403)
-        self.assertIn("капча или проверка браузера Ozon", str(caught.exception))
+        self.assertIn("проверка браузера Ozon не завершилась за 20 секунд", str(caught.exception))
         self.page.goto.assert_called_once()
 
     def test_strict_access_reports_explicit_ozon_captcha(self):
@@ -50,6 +50,17 @@ class BrowserPageTests(BrowserAccessTestCase):
             with self.assertRaises(BrowserCaptchaDenied):
                 access.fetch(OZON_URL)
         self.page.goto.assert_called_once()
+
+    def test_strict_ozon_check_detects_captcha_appearing_during_wait(self):
+        self.page.goto.return_value = Mock(ok=False, status=403)
+        self.page.url = OZON_URL
+        self.page.evaluate.side_effect = (False, True)
+        with self.access(strict_access=True) as access:
+            with self.assertRaises(BrowserCaptchaDenied):
+                access.fetch(OZON_URL)
+        self.assertEqual(self.page.wait_for_function.call_args.kwargs["arg"],
+                         {"searchPage": True, "detectCaptcha": True})
+        self.assertEqual(self.page.evaluate.call_count, 2)
 
     def test_yandex_captcha_with_http_200_retries_up_to_three_attempts(self):
         self.page.url = YANDEX_URL

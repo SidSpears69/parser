@@ -12,6 +12,7 @@ from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 from web_parser.browser_access import BrowserPageAccess
+from web_parser.browser_access.checks import raise_if_captcha
 from web_parser.layout_monitor import browser_fallback_fields, report_layout_fallback
 
 
@@ -210,6 +211,7 @@ def parse_ozon_search(
             page.wait_for_function(_READY_CHECK, arg=_CARD_SELECTORS, timeout=12_000)
         except PlaywrightTimeoutError:
             pass
+        raise_if_captcha(page, None)
         raw_cards = page.evaluate(_EXTRACT_CARDS, _CARD_SELECTORS)
         if not raw_cards:
             if page.evaluate(_EMPTY_CHECK):

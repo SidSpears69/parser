@@ -10,7 +10,7 @@ from web_parser.browser_access.checks import (
     raise_if_captcha, raise_if_yandex_captcha, retryable_status, validate_url,
 )
 from web_parser.browser_access.models import (
-    BrowserAccessCancelled, BrowserAccessDenied, BrowserAccessError, BrowserFetchFailed,
+    BrowserAccessCancelled, BrowserAccessDenied, BrowserAccessError, BrowserCaptchaDenied, BrowserFetchFailed,
     PageSnapshot, YandexCaptchaDenied,
 )
 from web_parser.browser_access.wildberries import WildberriesBrowserSession
@@ -92,8 +92,11 @@ class BrowserPageAccess(WildberriesBrowserSession):
                         # renders the requested search results in the same tab.
                         search_page = urlsplit(url).path.lower().startswith("/search")
                         page.wait_for_function(
-                            """(searchPage) => {
+                            """({searchPage, detectCaptcha}) => {
                                 const text = document.body?.innerText.trim() || '';
+                                if (detectCaptcha && /(?:подтвердите|докажите).{0,100}не (?:робот|бот)/i.test(
+                                    text.replace(/\\s+/g, ' ')
+                                )) return true;
                                 const searchReady = !searchPage
                                     || !!document.querySelector('a[href*="/product/"]')
                                     || /ничего не найдено|ничего не нашлось|по вашему запросу ничего/i.test(text);
@@ -102,7 +105,7 @@ class BrowserPageAccess(WildberriesBrowserSession):
                                     && !text.includes('Похоже, нет соединения')
                                     && searchReady;
                             }""",
-                            arg=search_page,
+                            arg={"searchPage": search_page, "detectCaptcha": self._strict_access},
                             timeout=_OZON_CHALLENGE_TIMEOUT_MS,
                         )
                     elif wildberries_challenge:
@@ -142,9 +145,9 @@ class BrowserPageAccess(WildberriesBrowserSession):
                     if self._strict_access and not yandex_market:
                         raise_if_captcha(page, response.status)
                     if ozon_challenge:
-                        raise BrowserAccessDenied(
+                        raise BrowserCaptchaDenied(
                             response.status,
-                            "капча или проверка браузера Ozon не пройдена; страница недоступна.",
+                            "проверка браузера Ozon не завершилась за 20 секунд; выдача не появилась.",
                         ) from None
                     if wildberries_challenge:
                         raise BrowserAccessDenied(response.status) from None
