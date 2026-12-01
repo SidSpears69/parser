@@ -2,9 +2,11 @@
 
 from unittest.mock import Mock, patch
 
-from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+from playwright.sync_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
 
-from web_parser.browser_access import BrowserAccessDenied, BrowserAccessError, BrowserCaptchaDenied
+from web_parser.browser_access import (
+    BrowserAccessDenied, BrowserAccessError, BrowserCaptchaDenied, BrowserProxyConnectionFailed,
+)
 
 from .base import WILDBERRIES_BRAND_URL, WILDBERRIES_URL, BrowserAccessTestCase
 
@@ -223,3 +225,39 @@ class WildberriesBrowserTests(BrowserAccessTestCase):
             with self.assertRaisesRegex(BrowserAccessError, "HTTP 404"):
                 access.fetch_wildberries_json(WILDBERRIES_URL)
         self.page.wait_for_timeout.assert_not_called()
+
+    def test_wildberries_reset_classifies_confirmed_http_proxy_gateway_failure(self):
+        proxy = {"server": "http://proxy.example:8080"}
+        for status in (502, 200, 407, None):
+            self.page.goto.reset_mock()
+            self.page.goto.side_effect = PlaywrightError(f": net::ERR_CONNECTION_RESET at {WILDBERRIES_URL}")
+            with (
+                self.subTest(status=status),
+                patch("web_parser.browser_access.navigation.http_proxy_gateway_status", return_value=status) as probe,
+                self.access(proxy=proxy, strict_access=True) as access,
+            ):
+                with self.assertRaises(BrowserAccessError) as caught:
+                    access.fetch_wildberries_json(WILDBERRIES_URL)
+                expected = BrowserProxyConnectionFailed if status == 502 else BrowserAccessError
+                self.assertIs(type(caught.exception), expected)
+                self.assertEqual(self.page.goto.call_count, 3)
+                probe.assert_called_once_with(proxy)
+
+    def test_wildberries_disallows_proxy_probe_after_a_document_response(self):
+        request = Mock(frame=self.page.main_frame)
+        request.is_navigation_request.return_value = True
+
+        def navigate(*_args, **_kwargs):
+            listener = self.page.on.call_args.args[1]
+            listener(Mock(status=403, url=WILDBERRIES_URL, request=request))
+            raise PlaywrightError(f"Page.goto: net::ERR_CONNECTION_RESET at {WILDBERRIES_URL}")
+
+        self.page.goto.side_effect = navigate
+        proxy = {"server": "http://proxy.example:8080"}
+        with (
+            patch("web_parser.browser_access.navigation.http_proxy_gateway_status") as probe,
+            self.access(attempts=1, proxy=proxy, strict_access=True) as access,
+        ):
+            with self.assertRaisesRegex(BrowserAccessError, "ERR_CONNECTION_RESET"):
+                access.fetch_wildberries_json(WILDBERRIES_URL)
+        probe.assert_not_called()

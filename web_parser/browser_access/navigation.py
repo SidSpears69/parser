@@ -12,6 +12,7 @@ from web_parser.browser_access.models import (
     BrowserAccessDenied, BrowserFetchFailed, BrowserLoginRequired, BrowserProxyAuthenticationRequired,
     BrowserProxyConnectionFailed, BrowserSessionClosed,
 )
+from web_parser.browser_access.proxy_health import http_proxy_gateway_status
 from web_parser.browser_access.session import BrowserSession
 from web_parser.network_errors import browser_context_is_closed
 from web_parser.socks5_relay import responds_to_socks5_greeting
@@ -25,6 +26,9 @@ _PROXY_CONNECTION_ERROR = re.compile(
 )
 _SOCKS_CONNECTION_ERROR = re.compile(
     rf"^{_NAVIGATION_ERROR_PREFIX}net::ERR_SOCKS_CONNECTION_FAILED(?:\s|$)"
+)
+_CONNECTION_RESET_ERROR = re.compile(
+    rf"^{_NAVIGATION_ERROR_PREFIX}(?:net::ERR_CONNECTION_RESET|NS_ERROR_NET_RESET)(?:\s|$)"
 )
 _HTTP_RESPONSE_CODE_FAILURE = "net::ERR_HTTP_RESPONSE_CODE_FAILURE"
 _PROXY_CONNECT_TIMEOUT_SECONDS = 2
@@ -158,6 +162,17 @@ class BrowserNavigation(BrowserSession):
         path = urlsplit(page.url).path.lower().rstrip("/")
         if path in ("/login", "/signin", "/sign-in", "/auth/login"):
             raise BrowserLoginRequired(status, "страница перенаправила на вход в аккаунт.")
+
+    def _check_http_proxy_after_reset(self, error: PlaywrightError) -> None:
+        if not self._strict_access or self.proxy is None or not _CONNECTION_RESET_ERROR.match(str(error)):
+            return
+        self._check_cancelled()
+        status = http_proxy_gateway_status(self.proxy)
+        self._check_cancelled()
+        if status in (502, 503, 504):
+            raise BrowserProxyConnectionFailed(
+                f"Прокси не открыл контрольный HTTPS-туннель (HTTP {status})."
+            ) from error
 
     def _check_browser_interruption(self, error: PlaywrightError) -> None:
         self._check_cancelled()

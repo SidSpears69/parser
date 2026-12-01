@@ -94,6 +94,9 @@ class FTPPageTests(UiTestCase):
         ):
             upload = self._walk(failed_urls=(links.ozon_url, links.wildberries_url, links.yandex_market_url))
         self.assertIn("Загружено: 0; ошибок: 3", self.page.run_status.text())
+        log = self.page.log.editor.toPlainText()
+        self.assertIn("Не удалось загрузить страницу Wildberries.", log)
+        self.assertIn("Резервный HTTP-запрос: Не удалось получить данные Wildberries.", log)
         self._assert_ftp_skipped(upload)
 
     def test_partial_results_keep_previous_publication(self):

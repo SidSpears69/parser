@@ -176,8 +176,10 @@ class BrowserWalkThread(QThread):
                     except BrowserAccessError as browser_error:
                         try:
                             return client.fetch(listing_url)
-                        except WildberriesError:
-                            raise browser_error from None
+                        except WildberriesError as request_error:
+                            raise BrowserAccessError(
+                                f"{browser_error} Резервный HTTP-запрос: {request_error}"
+                            ) from request_error
                     return client.parse_document(document)
 
                 for product in self.links:
