@@ -7,10 +7,10 @@ import smtplib
 import tempfile
 import time
 from types import SimpleNamespace
-from typing import cast
 import unittest
 from unittest.mock import Mock, patch
 
+from playwright.sync_api import Page
 from PySide6.QtWidgets import QApplication
 from PySide6.QtTest import QTest
 
@@ -216,33 +216,24 @@ class EmergencyStopTests(unittest.TestCase):
         export.assert_not_called()
 
     def test_failed_fallback_extraction_is_fatal_for_browser_marketplaces(self):
-        class Page:
-            def __init__(self, cards):
-                self.cards = cards
-
-            def wait_for_function(self, *_args, **_kwargs):
-                pass
-
-            def wait_for_selector(self, *_args, **_kwargs):
-                pass
-
-            def evaluate(self, *_args):
-                return self.cards
-
         ozon_card = {
             "image_url": "https://ir.ozone.ru/s3/test.jpg",
             "product_url": "/product/test-1", "name": "Товар",
             "current_price": None, "_layout_fallbacks": ["цена"],
         }
+        ozon_page = Mock(spec=Page, url="https://www.ozon.ru/search/?text=test")
+        ozon_page.evaluate.side_effect = [False, [ozon_card]]
         with self.assertRaises(OzonLayoutError):
-            parse_ozon_search(cast(BrowserPageAccess, SimpleNamespace(page=Page([ozon_card]))))
+            parse_ozon_search(Mock(spec=BrowserPageAccess, page=ozon_page))
         yandex_card = {
             "image_url": "https://avatars.mds.yandex.net/get-mpic/1/orig",
             "product_url": "/product--test/1", "name": "Товар",
             "price": None, "discounted_price": None, "_layout_fallbacks": ["цена"],
         }
+        yandex_page = Mock(spec=Page)
+        yandex_page.evaluate.return_value = [yandex_card]
         with self.assertRaises(YandexMarketLayoutError):
-            parse_yandex_search(Mock(spec=BrowserPageAccess, page=Page([yandex_card])))
+            parse_yandex_search(Mock(spec=BrowserPageAccess, page=yandex_page))
 
     def test_recorded_error_reaches_configured_admin_email(self):
         with tempfile.TemporaryDirectory() as folder:
