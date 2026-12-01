@@ -239,6 +239,8 @@ def export_run(
     absolute, base = _path_parts(remote_path)
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S") + "-" + uuid4().hex[:8]
     image_directory = f"images/{run_id}"
+    photos = tuple(image for batch in saved_images.values() for image in batch)
+    uploaded = 0
 
     def check_cancelled(_block: bytes | None = None) -> None:
         if cancel_requested():
@@ -246,7 +248,6 @@ def export_run(
 
     for attempt in (1, 2):
         ftp = FTP(timeout=20)
-        uploaded = 0
         stage = "подключение"
         publishing = False
         retry = False
@@ -257,21 +258,21 @@ def export_run(
             ftp.login(username, password)
             ftp.set_pasv(True)
             home = ftp.pwd()
-            for batch in saved_images.values():
-                for image in batch:
-                    check_cancelled()
-                    relative = _image_relative_path(site, image, image_root)
-                    parts = tuple(_remote_image_path(relative, image_directory).split("/"))
-                    stage = f"подготовка каталога фото (ID {image.product_id})"
-                    _enter_directory(ftp, home, absolute, (*base, *parts[:-1]))
-                    stage = f"передача фото (ID {image.product_id}, №{image.position})"
-                    try:
-                        source = image.path.open("rb")
-                    except OSError as error:
-                        raise FTPExportError("Сохранённое фото недоступно для чтения.") from error
-                    with source:
-                        ftp.storbinary(f"STOR {parts[-1]}", source, callback=check_cancelled)
-                    uploaded += 1
+            # STOR returns only after the server confirms the transfer.
+            for image in photos[uploaded:]:
+                check_cancelled()
+                relative = _image_relative_path(site, image, image_root)
+                parts = tuple(_remote_image_path(relative, image_directory).split("/"))
+                stage = f"подготовка каталога фото ({image.marketplace}, ID {image.product_id})"
+                _enter_directory(ftp, home, absolute, (*base, *parts[:-1]))
+                stage = f"передача фото ({image.marketplace}, ID {image.product_id}, №{image.position})"
+                try:
+                    source = image.path.open("rb")
+                except OSError as error:
+                    raise FTPExportError("Сохранённое фото недоступно для чтения.") from error
+                with source:
+                    ftp.storbinary(f"STOR {parts[-1]}", source, callback=check_cancelled)
+                uploaded += 1
             check_cancelled()
             document = build_document(
                 site, links, results, saved_images,

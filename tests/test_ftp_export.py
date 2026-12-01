@@ -191,12 +191,16 @@ class FTPExportTests(unittest.TestCase):
     def test_failed_photo_does_not_publish_json(self):
         fake = MemoryFTP()
         fake.fail_image = True
+        output = "/exports/processed_products.json"
+        previous = b"previous publication"
+        fake.files[output] = previous
         with patch("web_parser.ftp_export.FTP", return_value=fake):
             with self.assertRaises(FTPExportError) as caught:
                 export_run(SITE, self.links, self.results, self.images, SETTINGS, image_root=self.root)
-        self.assertNotIn("/exports/processed_products.json", fake.files)
+        self.assertEqual(fake.files[output], previous)
         self.assertTrue(fake.closed)
         self.assertIn("передача фото", str(caught.exception))
+        self.assertIn("Ozon, ID 1473, №1", str(caught.exception))
         self.assertIn("FTP 550", str(caught.exception))
         self.assertNotIn(SETTINGS["password"], str(caught.exception))
 
@@ -221,6 +225,41 @@ class FTPExportTests(unittest.TestCase):
         self.assertTrue(second.closed)
         self.assertEqual(result.uploaded_images, 1)
         self.assertIn("/exports/processed_products.json", second.files)
+
+    def test_reconnect_resumes_at_the_first_unconfirmed_photo(self):
+        class ClosedDuringSecondPhoto(MemoryFTP):
+            def storbinary(self, command, source, *, callback=None):
+                if command == "STOR 2.jpg":
+                    self.files[self._path("2.jpg")] = source.read(3)
+                    raise EOFError
+                super().storbinary(command, source, callback=callback)
+
+        first_image, = self.images[("1473", "Ozon")]
+        second_path = first_image.path.with_name("2.jpg")
+        second_path.write_bytes(b"\xff\xd8\xffsecond photo bytes")
+        second_image = SavedImage(
+            "1473", "Ozon", 2, self.ozon.image_url, second_path, second_path.stat().st_size,
+        )
+        images = {("1473", "Ozon"): (first_image, second_image)}
+        results = {**self.results, "Ozon": {"1473": (self.ozon, self.ozon)}}
+        first, second = ClosedDuringSecondPhoto(), MemoryFTP()
+        second.files, second.directories = first.files, first.directories
+
+        with (
+            patch("web_parser.ftp_export.FTP", side_effect=(first, second)),
+            patch("web_parser.ftp_export.sleep"),
+        ):
+            result = export_run(SITE, self.links, results, images, SETTINGS, image_root=self.root)
+
+        document = json.loads(second.files[result.remote_json])
+        products = document["products"][0]["marketplaces"]["ozon"]["products"]
+        first_remote, second_remote = (f"/exports/{product['image_path']}" for product in products)
+        self.assertIn(f"STOR {first_remote}", first.commands)
+        self.assertNotIn(f"STOR {first_remote}", second.commands)
+        self.assertIn(f"STOR {second_remote}", second.commands)
+        self.assertEqual(second.files[first_remote], first_image.path.read_bytes())
+        self.assertEqual(second.files[second_remote], second_path.read_bytes())
+        self.assertEqual(result.uploaded_images, 2)
 
     def test_does_not_retry_ambiguous_json_publication_failure(self):
         class FailedPublish(MemoryFTP):
