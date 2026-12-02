@@ -44,6 +44,7 @@ class BrowserWalkThread(QThread):
     route_changed = Signal(str, str, int)
     ftp_upload_started = Signal()
     browser_notice = Signal(str)
+    browser_launch_notice = Signal(str)
 
     def __init__(
         self, site: str, installation: BrowserInstallation, links: tuple[ProductLinks, ...],
@@ -167,7 +168,7 @@ class BrowserWalkThread(QThread):
                         )
                         notice = getattr(access, "launch_notice", None)
                         if notice:
-                            self.browser_notice.emit(notice)
+                            self.browser_launch_notice.emit(notice)
                     return browsers[route]
 
                 def load_wildberries(
@@ -259,10 +260,6 @@ class BrowserWalkThread(QThread):
                                     route_error = error
                                     candidates.popleft()
                                     if candidates:
-                                        if isinstance(error, BrowserProxyAuthenticationRequired):
-                                            self.browser_notice.emit(
-                                                f"{marketplace}, товар {product.product_id}, прокси №{route}. {error}"
-                                            )
                                         self.route_changed.emit(product.product_id, marketplace, candidates[0])
                                     continue
                                 except YandexCaptchaDenied as error:
@@ -280,17 +277,6 @@ class BrowserWalkThread(QThread):
                                         route_error = error
                                         candidates.popleft()
                                         if candidates:
-                                            if marketplace == "Ozon" and isinstance(error, BrowserCaptchaDenied):
-                                                connection = f"прокси №{route}" if route else "прямое подключение"
-                                                self.browser_notice.emit(
-                                                    f"Ozon, товар {product.product_id}, {connection}. {error}"
-                                                )
-                                            if marketplace == "Wildberries" and error.status == 498:
-                                                connection = f"прокси №{route}" if route else "прямое подключение"
-                                                self.browser_notice.emit(
-                                                    f"Wildberries, товар {product.product_id}, {connection}. {error} "
-                                                    "Пробуем следующий маршрут."
-                                                )
                                             self.route_changed.emit(product.product_id, marketplace, candidates[0])
                                         continue
                                     if error.status in (401, 403, 498) or isinstance(error, BrowserLoginRequired):

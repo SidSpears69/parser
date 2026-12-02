@@ -127,6 +127,7 @@ class SiteWalkPage(SiteLinksPage):
         thread.route_changed.connect(self._walk_route_changed)
         thread.ftp_upload_started.connect(self._walk_ftp_upload_started)
         thread.browser_notice.connect(self._walk_browser_notice)
+        thread.browser_launch_notice.connect(self._walk_browser_launch_notice)
         thread.finished.connect(self._walk_finished)
         thread.start()
         self._update_links_controls()
@@ -179,6 +180,11 @@ class SiteWalkPage(SiteLinksPage):
     def _walk_browser_notice(self, message: str) -> None:
         if not self._shutting_down:
             self.log.append_error("", "", f"Браузер: {message}")
+
+    @Slot(str)
+    def _walk_browser_launch_notice(self, message: str) -> None:
+        if not self._shutting_down:
+            self.run_status.setText(_soft_wrap(message))
 
     @Slot(str, str, int)
     def _walk_route_changed(self, product_id: str, marketplace: str, route: int) -> None:

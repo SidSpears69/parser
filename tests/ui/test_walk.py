@@ -325,7 +325,7 @@ class WalkTests(UiTestCase):
         self.assertIn("Сборка Firefox", page.log.editor.toPlainText())
         self.assertTrue(page.start_button.isEnabled())
 
-    def test_temporary_profile_notice_is_logged(self):
+    def test_successful_launch_with_temporary_profile_does_not_create_log_entry(self):
         page = self.window.pages[SITES[0]]
         self._load_links(page, [ProductLinks(
             "42", "https://ozon.example/42", "https://wb.example/42", "https://ya.example/42",
@@ -344,18 +344,19 @@ class WalkTests(UiTestCase):
                 pass
 
             @staticmethod
-            def fetch(_url, **_kwargs):
-                raise BrowserAccessError("Тестовая ошибка страницы")
+            def fetch(url, **_kwargs):
+                return PageSnapshot(url, url, 200, "<html>Товар</html>", 1)
 
             @staticmethod
             def fetch_wildberries_json(_url):
-                raise BrowserAccessError("Тестовая ошибка страницы")
+                return {"products": [{"id": 519585970}]}
 
         with patch("web_parser.ui.workers.BrowserPageAccess", NoticeAccess):
             page.start_button.click()
             self._wait_for_walk(page)
-        self.assertIn("временным профилем", page.log.editor.toPlainText())
-        self.assertIn("временным профилем", page.log.file.path.read_text(encoding="utf-8"))
+        self.assertIn("Загружено: 3; ошибок: 0", page.run_status.text())
+        self.assertEqual(page.log.editor.toPlainText(), "")
+        self.assertFalse(page.log.file.path.exists())
 
     def test_stop_cancels_walk_and_closes_browser_session(self):
         page = self.window.pages[SITES[0]]

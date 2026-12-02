@@ -236,9 +236,7 @@ class MarketplaceRoutesTests(unittest.TestCase):
             (first.ozon_url, third_proxy), (second.ozon_url, third_proxy),
         ])
         self.assertIn((first.product_id, "Ozon", third_proxy), self.image_routes)
-        self.assertEqual(len(notices), 1)
-        self.assertIn("прокси №2", notices[0])
-        self.assertIn("HTTP 407", notices[0])
+        self.assertEqual(notices, [])
 
     def test_failed_direct_request_ends_route_sequence(self):
         product = self.links[0]
@@ -514,7 +512,7 @@ class MarketplaceRoutesTests(unittest.TestCase):
                          [self.first_proxy, self.second_proxy])
         self.assertIn((self.links[1].ozon_url, self.second_proxy), self.visited)
 
-    def test_ozon_captcha_reason_is_logged_when_next_route_succeeds(self):
+    def test_ozon_captcha_does_not_emit_browser_notice_when_next_route_succeeds(self):
         product = self.links[0]
         self.failures[product.ozon_url, self.first_proxy] = BrowserCaptchaDenied(
             403, "проверка браузера Ozon не завершилась за 20 секунд; выдача не появилась."
@@ -529,10 +527,7 @@ class MarketplaceRoutesTests(unittest.TestCase):
         worker.run()
 
         self.assertEqual((worker.loaded, worker.failed), (3, 0))
-        self.assertEqual(len(notices), 1)
-        self.assertIn("Ozon, товар 1, прокси №1", notices[0])
-        self.assertIn("HTTP 403", notices[0])
-        self.assertIn("проверка браузера Ozon не завершилась", notices[0])
+        self.assertEqual(notices, [])
 
     def test_ozon_captcha_on_all_routes_fails_only_current_product(self):
         first, second = self.links
