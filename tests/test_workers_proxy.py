@@ -156,6 +156,30 @@ class MarketplaceRoutesTests(unittest.TestCase):
         self.assertEqual(self.wildberries_requests, [(product.wildberries_url, self.local_relay)])
         self.assertIn((product.product_id, "Wildberries", self.second_proxy), self.image_routes)
 
+    def test_wildberries_498_tries_next_proxy_and_remembers_it(self):
+        first, second = self.links
+        self.failures[first.wildberries_url, self.first_proxy] = BrowserAccessDenied(
+            498, "в браузере не появился JSON товаров Wildberries.",
+        )
+        worker = self._walk()
+        self.assertEqual((worker.loaded, worker.failed, worker.skipped), (6, 0, 0))
+        self.assertEqual([visit for visit in self.visited if visit[0] in (
+            first.wildberries_url, second.wildberries_url,
+        )], [
+            (first.wildberries_url, self.first_proxy), (first.wildberries_url, self.second_proxy),
+            (second.wildberries_url, self.second_proxy),
+        ])
+
+    def test_wildberries_498_all_routes_failed_does_not_skip_next_product(self):
+        first, second = self.links
+        for route in (self.first_proxy, self.second_proxy, None):
+            self.failures[first.wildberries_url, route] = BrowserAccessDenied(498)
+        worker = self._walk()
+        self.assertEqual((worker.loaded, worker.failed, worker.skipped), (5, 1, 0))
+        self.assertEqual([route for url, route in self.visited if url == first.wildberries_url],
+                         [self.first_proxy, self.second_proxy, None])
+        self.assertIn((second.wildberries_url, self.first_proxy), self.visited)
+
     def test_ozon_tries_third_proxy_after_connection_failure_and_http_407(self):
         http_slot, socks_slot = self.slots
         third_proxy = "http://third.example:8080"

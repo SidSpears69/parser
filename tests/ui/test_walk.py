@@ -257,9 +257,9 @@ class WalkTests(UiTestCase):
             "ozon_url", BrowserAccessDenied(403),
         )
 
-    def test_wildberries_denial_stops_requests_to_that_marketplace(self):
+    def test_wildberries_denial_continues_to_next_product(self):
         self._assert_marketplace_denial_logged(
-            "wildberries_url", BrowserAccessDenied(498),
+            "wildberries_url", BrowserAccessDenied(498), continue_marketplace=True,
         )
 
     def test_yandex_captcha_is_logged_once_and_next_url_is_opened(self):

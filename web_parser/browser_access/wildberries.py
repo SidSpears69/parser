@@ -12,12 +12,15 @@ from playwright.sync_api import Error as PlaywrightError, Response
 from web_parser.browser_access.checks import (
     AUTH_OR_RATE_LIMIT_STATUSES, raise_if_captcha, retryable_status, validate_url,
 )
-from web_parser.browser_access.models import BrowserAccessDenied, BrowserAccessError, BrowserProxyConnectionFailed
+from web_parser.browser_access.models import (
+    BrowserAccessDenied, BrowserAccessError, BrowserLoginRequired, BrowserProxyConnectionFailed,
+)
 from web_parser.browser_access.navigation import BrowserNavigation, NavigationState
 
 
 _WILDBERRIES_JSON_FIRST_WAIT_SECONDS = 45
 _WILDBERRIES_JSON_RETRY_WAIT_SECONDS = 10
+_WILDBERRIES_CHALLENGE_RELOADS = 3
 
 
 class WildberriesBrowserSession(BrowserNavigation):
@@ -25,6 +28,21 @@ class WildberriesBrowserSession(BrowserNavigation):
 
     def fetch_wildberries_json(self, url: str) -> object:
         """Capture search JSON even when the initial page response is HTTP 498."""
+        for reload in range(_WILDBERRIES_CHALLENGE_RELOADS + 1):
+            try:
+                return self._fetch_wildberries_json(
+                    url, retry_challenge=reload > 0,
+                )
+            except BrowserAccessDenied as error:
+                if (
+                    not self._strict_access or error.status != 498
+                    or isinstance(error, BrowserLoginRequired)
+                    or reload == _WILDBERRIES_CHALLENGE_RELOADS
+                ):
+                    raise
+        raise AssertionError("Unreachable Wildberries retry state")
+
+    def _fetch_wildberries_json(self, url: str, *, retry_challenge: bool) -> object:
         url = validate_url(url)
         page = self._page
         if page is None:
@@ -126,7 +144,7 @@ class WildberriesBrowserSession(BrowserNavigation):
                         continue
                     raise BrowserAccessError(f"Сервер вернул {last_problem}.")
                 wait_seconds = (
-                    _WILDBERRIES_JSON_FIRST_WAIT_SECONDS if attempt == 1
+                    _WILDBERRIES_JSON_FIRST_WAIT_SECONDS if attempt == 1 and not retry_challenge
                     else _WILDBERRIES_JSON_RETRY_WAIT_SECONDS
                 )
                 deadline = time.monotonic() + wait_seconds

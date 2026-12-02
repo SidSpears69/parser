@@ -266,7 +266,11 @@ class BrowserWalkThread(QThread):
                                         self.route_changed.emit(product.product_id, marketplace, candidates[0])
                                     continue
                                 except BrowserAccessDenied as error:
-                                    if error.status == 429 or isinstance(error, BrowserCaptchaDenied):
+                                    if (
+                                        error.status == 429 or isinstance(error, BrowserCaptchaDenied)
+                                        or (marketplace == "Wildberries" and error.status == 498
+                                            and not isinstance(error, BrowserLoginRequired))
+                                    ):
                                         route_error = error
                                         candidates.popleft()
                                         if candidates:
@@ -274,6 +278,12 @@ class BrowserWalkThread(QThread):
                                                 connection = f"прокси №{route}" if route else "прямое подключение"
                                                 self.browser_notice.emit(
                                                     f"Ozon, товар {product.product_id}, {connection}. {error}"
+                                                )
+                                            if marketplace == "Wildberries" and error.status == 498:
+                                                connection = f"прокси №{route}" if route else "прямое подключение"
+                                                self.browser_notice.emit(
+                                                    f"Wildberries, товар {product.product_id}, {connection}. {error} "
+                                                    "Пробуем следующий маршрут."
                                                 )
                                             self.route_changed.emit(product.product_id, marketplace, candidates[0])
                                         continue

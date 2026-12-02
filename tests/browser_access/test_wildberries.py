@@ -193,14 +193,51 @@ class WildberriesBrowserTests(BrowserAccessTestCase):
         self.assertEqual(caught.exception.status, 498)
         self.page.remove_listener.assert_called_once()
 
-    def test_strict_access_stops_after_unresolved_wildberries_challenge(self):
+    def test_strict_access_reloads_three_times_after_unresolved_wildberries_challenge(self):
         self.page.goto.return_value = Mock(ok=False, status=498)
-        with patch("web_parser.browser_access.wildberries.time.monotonic", side_effect=[0, 46]):
+        with patch("web_parser.browser_access.wildberries.time.monotonic", side_effect=[0, 46] * 4):
             with self.access(strict_access=True) as access:
                 with self.assertRaises(BrowserAccessDenied) as caught:
                     access.fetch_wildberries_json(WILDBERRIES_URL)
         self.assertEqual(caught.exception.status, 498)
-        self.page.goto.assert_called_once()
+        self.assertEqual(self.page.goto.call_count, 4)
+        self.assertEqual(self.page.remove_listener.call_count, 4)
+
+    def test_wildberries_498_reload_accepts_later_product_json(self):
+        api_response = Mock(
+            status=200, url="https://search.wb.ru/exactmatch/ru/common/v18/search?query=rope",
+        )
+        api_response.body.return_value = b'{"products":[{"id":42}]}'
+        listeners = []
+        self.page.on.side_effect = lambda _event, callback: listeners.append(callback)
+
+        def navigate(*_args, **_kwargs):
+            if self.page.goto.call_count == 3:
+                listeners[-1](api_response)
+            return Mock(ok=False, status=498)
+
+        self.page.goto.side_effect = navigate
+        with patch("web_parser.browser_access.wildberries.time.monotonic", side_effect=[0, 46, 0, 11]):
+            with self.access(strict_access=True) as access:
+                document = access.fetch_wildberries_json(WILDBERRIES_URL)
+        self.assertEqual(document, {"products": [{"id": 42}]})
+        self.assertEqual(self.page.goto.call_count, 3)
+
+    def test_wildberries_json_498_is_retried_on_same_route(self):
+        listeners = []
+        self.page.on.side_effect = lambda _event, callback: listeners.append(callback)
+        denied = Mock(status=498, url="https://search.wb.ru/exactmatch/ru/common/v18/search?query=rope")
+
+        def navigate(*_args, **_kwargs):
+            listeners[-1](denied)
+            return self.response
+
+        self.page.goto.side_effect = navigate
+        with self.access(strict_access=True) as access:
+            with self.assertRaises(BrowserAccessDenied) as caught:
+                access.fetch_wildberries_json(WILDBERRIES_URL)
+        self.assertEqual(caught.exception.status, 498)
+        self.assertEqual(self.page.goto.call_count, 4)
 
     def test_strict_access_keeps_rate_limit_from_wildberries_search_json(self):
         self.page.on.side_effect = lambda _event, callback: callback(Mock(
