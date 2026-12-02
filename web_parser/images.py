@@ -16,7 +16,7 @@ from urllib.parse import quote, urlsplit
 from playwright.sync_api import APIRequestContext, Error as PlaywrightError
 
 from web_parser.config import SITES
-from web_parser.network_errors import browser_context_is_closed, request_failure_reason
+from web_parser.network_errors import browser_interruption_reason, request_failure_reason
 from web_parser.paths import ARTIFACT_ROOT
 
 
@@ -200,7 +200,7 @@ class ImageStore:
                         raise ImageDownloadError("Фото превышает допустимый размер 30 МБ.")
                     return payload, _image_extension(payload)
             except PlaywrightError as error:
-                if browser_context_is_closed(error):
+                if browser_interruption_reason(error) is not None:
                     self._check_cancelled()
                     raise ImageRequestContextClosed("Браузер или его контекст закрыт при загрузке фото.") from error
                 last_problem = f"Не удалось загрузить фото по сети: {request_failure_reason(error)}."

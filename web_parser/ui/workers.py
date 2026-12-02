@@ -2,7 +2,9 @@
 
 from collections import deque
 from contextlib import ExitStack
+from pathlib import Path
 from threading import Event
+from traceback import extract_tb
 from urllib.parse import quote, quote_plus, urlsplit
 
 from PySide6.QtCore import QThread, Signal
@@ -15,6 +17,7 @@ from web_parser.browser_access import (
 from web_parser.browser_discovery import BrowserInstallation
 from web_parser.ftp_export import FTPExportCancelled, FTPExportError, FTPExportResult, export_run
 from web_parser.images import ImageDownloadCancelled, ImageRequestContextClosed, ImageStore, SavedImage
+from web_parser.network_errors import browser_interruption_reason
 from web_parser.ozon import OzonError, OzonLayoutError, OzonProduct, parse_ozon_search
 from web_parser.product_links import ProductLinks, ProductLinksError, fetch_product_links
 from web_parser.proxy_pool import MARKETPLACES, ProxyPool, WalkProxyRoutes
@@ -109,6 +112,7 @@ class BrowserWalkThread(QThread):
     def run(self) -> None:
         total = len(self.links) * len(MARKETPLACES)
         index = 0
+        stage = "Обход страниц"
         layout_context: tuple[str, str, str] | None = None
         reported_layouts: set[tuple[str, str]] = set()
 
@@ -140,11 +144,20 @@ class BrowserWalkThread(QThread):
                             self._pause(self.pause_seconds)
                             if self.stop_requested:
                                 raise BrowserAccessCancelled("Обход страниц остановлен пользователем.")
+
+                        def report_interruption(event_detail: str) -> None:
+                            notice_text = self._failure_message(BrowserSessionClosed(event_detail), [route])
+                            if layout_context is not None:
+                                item_id, item_marketplace, _ = layout_context
+                                notice_text = f"{item_marketplace}, товар {item_id}. {notice_text}"
+                            self.browser_notice.emit(notice_text)
+
                         access = resources.enter_context(BrowserPageAccess(
                             self.installation, self.pause_seconds, headless=self.headless,
                             sleep=self._pause, cancel_requested=self._stop_event.is_set,
                             profile_dir=profile, proxy=self.proxy_routes.proxies[route],
                             playwright=getattr(first, "playwright", None), strict_access=True,
+                            on_interruption=report_interruption,
                         ))
                         browsers[route] = access
                         image_stores[route] = ImageStore(
@@ -298,7 +311,8 @@ class BrowserWalkThread(QThread):
                             self.cancelled = True
                             return
                         except (BrowserSessionClosed, ImageRequestContextClosed) as error:
-                            raise BrowserAccessError(self._failure_message(error, attempted_routes)) from error
+                            reason = self._failure_message(error, attempted_routes)
+                            raise BrowserAccessError(f"{marketplace}, товар {product.product_id}. {reason}") from error
                         except YandexCaptchaDenied as error:
                             self.failed += 1
                             self.page_failed.emit(
@@ -325,12 +339,27 @@ class BrowserWalkThread(QThread):
                             self.page_loaded.emit(
                                 product.product_id, marketplace, index, total, status, route == 0,
                             )
+                stage = "Закрытие браузеров"
+            stage = "Выгрузка на FTP"
             self._upload_results(total)
         except (BrowserAccessError, OzonError, WildberriesError, YandexMarketError) as error:
             if self.stop_requested:
                 self.cancelled = True
             else:
                 self.error = str(error) or type(error).__name__
+        except Exception as error:
+            # Report unexpected worker failures before Qt emits finished.
+            if self.stop_requested:
+                self.cancelled = True
+                return
+            reason = browser_interruption_reason(error)
+            if reason is None:
+                frame = extract_tb(error.__traceback__)[-1]
+                reason = f"Внутренняя ошибка {type(error).__name__} ({Path(frame.filename).name}:{frame.lineno})."
+            if stage == "Обход страниц" and layout_context is not None:
+                product_id, marketplace_name, _ = layout_context
+                stage = f"{marketplace_name}, товар {product_id}"
+            self.error = f"{stage}. {reason}"
 
     def _upload_results(self, total: int) -> None:
         if self.stop_requested:

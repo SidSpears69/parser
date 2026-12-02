@@ -16,6 +16,22 @@ from .base import BINARY, CHROME, URL, BrowserAccessTestCase
 
 
 class BrowserSessionTests(BrowserAccessTestCase):
+    def test_browser_reports_a_crash_once_even_if_the_context_closes_afterwards(self):
+        notices = []
+        with self.access(on_interruption=notices.append):
+            on_crash = next(call.args[1] for call in self.page.on.call_args_list if call.args[0] == "crash")
+            on_crash(self.page)
+            self.context.on.call_args.args[1](self.context)
+
+        self.assertEqual(notices, ["Вкладка браузера аварийно завершилась."])
+
+    def test_normal_cleanup_does_not_report_a_browser_interruption(self):
+        notices = []
+        with self.access(on_interruption=notices.append):
+            on_close = self.context.on.call_args.args[1]
+            self.context.close.side_effect = lambda: on_close(self.context)
+        self.assertEqual(notices, [])
+
     def test_selected_chromium_binary_uses_context_stealth_without_custom_flags(self):
         with self.access() as access:
             result = access.fetch(URL)

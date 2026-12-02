@@ -229,9 +229,26 @@ class MarketplaceRoutesTests(unittest.TestCase):
 
         self.assertEqual(self.visited, [(first_url, self.first_proxy)])
         self.assertIn("Браузер или его контекст закрыт.", worker.error or "")
+        self.assertIn(f"Ozon, товар {self.links[0].product_id}", worker.error or "")
         self.assertIn("прокси №1 (HTTP)", worker.error or "")
         self.assertIsNone(worker.ftp_result)
         export.assert_not_called()
+
+    def test_worker_reports_driver_disconnect_or_unexpected_exception(self):
+        product = self.links[0]
+        for error, expected in (
+            (Exception("Connection closed while reading from the driver"), "Прервалась связь с драйвером Playwright."),
+            (TypeError("private error details"), "Внутренняя ошибка TypeError"),
+        ):
+            with self.subTest(error=type(error).__name__), patch("web_parser.ui.workers.export_run") as export:
+                self.visited.clear()
+                self.failures[product.ozon_url, self.first_proxy] = error
+                worker = self._walk(ftp_settings={"host": "ftp.example"})
+                self.assertEqual(self.visited, [(product.ozon_url, self.first_proxy)])
+                self.assertIn(f"Ozon, товар {product.product_id}", worker.error or "")
+                self.assertIn(expected, worker.error or "")
+                self.assertNotIn("private error details", worker.error or "")
+                export.assert_not_called()
 
     def test_direct_route_is_remembered_after_proxy_connection_failures(self):
         product = self.links[0]

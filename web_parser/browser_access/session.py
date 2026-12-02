@@ -92,6 +92,7 @@ class BrowserSession:
         proxy: dict[str, str] | None = None,
         playwright: Playwright | None = None,
         strict_access: bool = False,
+        on_interruption: Callable[[str], None] | None = None,
     ) -> None:
         if not 0 <= pause_seconds <= 3600:
             raise ValueError("Пауза должна быть от 0 до 3600 секунд.")
@@ -103,6 +104,8 @@ class BrowserSession:
         self.headless = headless
         self._sleep = sleep
         self._cancel_requested = cancel_requested
+        self._on_interruption = on_interruption
+        self._interruption_reported = False
         self.profile_dir = Path(profile_dir) if profile_dir is not None else None
         self.proxy = proxy.copy() if proxy is not None else None
         self._strict_access = strict_access
@@ -244,6 +247,17 @@ class BrowserSession:
             self._page = pages[0] if pages else self._context.new_page()
             for stale_page in pages[1:]:
                 stale_page.close()
+            if self._on_interruption is not None:
+                self._interruption_reported = False
+                self._page.on(
+                    "crash", lambda _page: self._report_interruption("Вкладка браузера аварийно завершилась."),
+                )
+                self._page.on(
+                    "close", lambda _page: self._report_interruption("Рабочая вкладка закрылась во время обхода."),
+                )
+                self._context.on(
+                    "close", lambda _context: self._report_interruption("Контекст браузера закрылся во время обхода."),
+                )
             self._navigated_once = False
         except BrowserAccessError:
             try:
@@ -269,6 +283,14 @@ class BrowserSession:
                 f"Не удалось запустить {name} через Playwright: {self._safe_error(error)}"
             ) from error
         return self
+
+    def _report_interruption(self, reason: str) -> None:
+        if (
+            self._on_interruption is not None and self._page is not None
+            and not self._interruption_reported and not self._cancel_requested()
+        ):
+            self._interruption_reported = True
+            self._on_interruption(reason)
 
     def _browser_proxy_options(self) -> dict[str, dict[str, str]]:
         if self.proxy is None:

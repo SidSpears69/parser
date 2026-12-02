@@ -15,7 +15,7 @@ from web_parser.browser_access.models import (
 )
 from web_parser.browser_access.proxy_health import http_proxy_gateway_status
 from web_parser.browser_access.session import BrowserSession
-from web_parser.network_errors import browser_context_is_closed
+from web_parser.network_errors import browser_interruption_reason
 from web_parser.socks5_relay import responds_to_socks5_greeting
 
 
@@ -197,5 +197,6 @@ class BrowserNavigation(BrowserSession):
 
     def _check_browser_interruption(self, error: PlaywrightError) -> None:
         self._check_cancelled()
-        if browser_context_is_closed(error):
-            raise BrowserSessionClosed("Браузер или его контекст закрыт.") from error
+        reason = browser_interruption_reason(error)
+        if reason is not None:
+            raise BrowserSessionClosed(reason) from error
