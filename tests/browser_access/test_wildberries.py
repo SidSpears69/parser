@@ -271,6 +271,31 @@ class WildberriesBrowserTests(BrowserAccessTestCase):
                 access.fetch_wildberries_json(WILDBERRIES_URL)
         self.assertEqual(self.page.goto.call_count, 3)
 
+    def test_wildberries_classifies_navigation_abort_after_main_document_response(self):
+        request = Mock(frame=self.page.main_frame)
+        request.is_navigation_request.return_value = True
+        proxy = {"server": "socks5://proxy.example:1080"}
+        for status, captcha, expected in (
+            (302, False, BrowserFetchFailed),
+            (200, False, BrowserFetchFailed),
+            (403, False, BrowserAccessError),
+            (200, True, BrowserAccessDenied),
+        ):
+            document_response = Mock(status=status, url=WILDBERRIES_URL, request=request)
+
+            def navigate(*_args, observed=document_response, **_kwargs):
+                capture_document = self.page.on.call_args.args[1]
+                capture_document(observed)
+                raise PlaywrightError(": NS_ERROR_ABORT")
+
+            self.page.goto.side_effect = navigate
+            self.page.evaluate.return_value = captcha
+            with self.subTest(status=status, captcha=captcha), self.access(proxy=proxy, strict_access=True) as access:
+                with self.assertRaises(BrowserAccessError) as caught:
+                    access.fetch_wildberries_json(WILDBERRIES_URL)
+                self.assertIs(type(caught.exception), expected)
+                self.assertIn(f"HTTP {status}", str(caught.exception))
+
     def test_wildberries_reset_classifies_confirmed_http_proxy_gateway_failure(self):
         proxy = {"server": "http://proxy.example:8080"}
         for status in (502, 200, 407, None):

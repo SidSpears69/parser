@@ -13,7 +13,8 @@ from web_parser.browser_access.checks import (
     AUTH_OR_RATE_LIMIT_STATUSES, raise_if_captcha, retryable_status, validate_url,
 )
 from web_parser.browser_access.models import (
-    BrowserAccessDenied, BrowserAccessError, BrowserFetchFailed, BrowserLoginRequired, BrowserProxyConnectionFailed,
+    BrowserAccessDenied, BrowserAccessError, BrowserCaptchaDenied, BrowserFetchFailed,
+    BrowserLoginRequired, BrowserProxyConnectionFailed,
 )
 from web_parser.browser_access.navigation import BrowserNavigation, NavigationState
 
@@ -171,8 +172,24 @@ class WildberriesBrowserSession(BrowserNavigation):
                 )
             self._check_http_proxy_after_reset(navigation)
             message = f"В открытой выдаче Wildberries {last_problem}. Попыток: {self.attempts}."
-            if navigation.error is not None and not navigation.document_response_seen:
+            document_statuses = navigation.document_statuses
+            navigation_aborted = navigation.aborted
+            if navigation_aborted and document_statuses:
+                codes = ", ".join(f"HTTP {code}" for code in dict.fromkeys(document_statuses))
+                message += f" До прерывания получены ответы {codes}."
+            if navigation.error is not None and (
+                not document_statuses or (navigation_aborted and all(200 <= code < 400 for code in document_statuses))
+            ):
                 self._check_cancelled()
+                if self._strict_access and document_statuses:
+                    last_document_status = document_statuses[-1]
+                    try:
+                        self._check_access_response(page, last_document_status)
+                        raise_if_captcha(page, last_document_status)
+                    except BrowserCaptchaDenied as error:
+                        raise BrowserAccessDenied(error.status) from error
+                    except PlaywrightError as error:
+                        self._check_browser_interruption(error)
                 raise BrowserFetchFailed(message) from navigation.error
             raise BrowserAccessError(message)
         finally:

@@ -1,7 +1,7 @@
 """Navigation and error handling shared by marketplace page loaders."""
 
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import re
 from typing import Literal
 from urllib.parse import urlsplit
@@ -31,6 +31,9 @@ _SOCKS_CONNECTION_ERROR = re.compile(
 _CONNECTION_RESET_ERROR = re.compile(
     rf"^{_NAVIGATION_ERROR_PREFIX}(?:net::ERR_CONNECTION_RESET|NS_ERROR_NET_RESET)(?:\s|$)"
 )
+_NAVIGATION_ABORT_ERROR = re.compile(
+    rf"^{_NAVIGATION_ERROR_PREFIX}(?:NS_ERROR_ABORT|net::ERR_ABORTED)(?:\s|$)"
+)
 _HTTP_RESPONSE_CODE_FAILURE = "net::ERR_HTTP_RESPONSE_CODE_FAILURE"
 _PROXY_CONNECT_TIMEOUT_SECONDS = 2
 
@@ -39,8 +42,12 @@ _PROXY_CONNECT_TIMEOUT_SECONDS = 2
 class NavigationState:
     """Record document responses and the last navigation error for one URL."""
 
-    document_response_seen: bool = False
+    document_statuses: list[int] = field(default_factory=list)
     error: PlaywrightError | None = None
+
+    @property
+    def aborted(self) -> bool:
+        return self.error is not None and _NAVIGATION_ABORT_ERROR.match(str(self.error)) is not None
 
 
 class BrowserNavigation(BrowserSession):
@@ -67,7 +74,7 @@ class BrowserNavigation(BrowserSession):
             request = observed_response.request
             with suppress(PlaywrightError):
                 if request.is_navigation_request() and request.frame == page.main_frame:
-                    state.document_response_seen = True
+                    state.document_statuses.append(observed_response.status)
                     if not ozon:
                         return
                     navigation_status = observed_response.status if is_ozon_url(observed_response.url) else None
@@ -116,7 +123,7 @@ class BrowserNavigation(BrowserSession):
                         raise BrowserFetchFailed(message) from error
                     raise
                 if response is not None:
-                    state.document_response_seen = True
+                    state.document_statuses.append(response.status)
                 if (response is not None and response.status == 407 and worker_origin
                         and not worker_recovery_attempted and self._strict_access):
                     worker_recovery_attempted = True
@@ -183,7 +190,7 @@ class BrowserNavigation(BrowserSession):
     def _check_http_proxy_after_reset(self, state: NavigationState) -> None:
         error = state.error
         if (
-            state.document_response_seen or error is None or not self._strict_access or self.proxy is None
+            state.document_statuses or error is None or not self._strict_access or self.proxy is None
             or not _CONNECTION_RESET_ERROR.match(str(error))
         ):
             return
