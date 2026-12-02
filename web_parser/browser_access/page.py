@@ -198,6 +198,8 @@ class BrowserPageAccess(WildberriesBrowserSession):
             )
             raise last_captcha_error
         self._check_http_proxy_after_reset(navigation)
+        if is_ozon_url(url) and self._check_socks5_after_failed_navigation(page, navigation):
+            last_problem += ". Контрольный HTTPS-запрос через SOCKS5 выполнен"
         raise BrowserFetchFailed(
             f"Не удалось получить страницу {url}. Попыток: {max_attempts}; {last_problem}."
         )

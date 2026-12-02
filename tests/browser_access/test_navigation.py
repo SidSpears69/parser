@@ -270,6 +270,45 @@ class BrowserNavigationTests(BrowserAccessTestCase):
         self.assertIs(type(caught.exception), BrowserFetchFailed)
         self.assertEqual(self.page.goto.call_count, 3)
 
+    def test_ozon_err_failed_checks_socks5_through_a_neutral_https_request(self):
+        proxy = {"server": "socks5://proxy.example:1080"}
+        for probe_error, expected, detail in (
+            (None, BrowserFetchFailed, "Контрольный HTTPS-запрос через SOCKS5 выполнен"),
+            (PlaywrightError("Socks5 proxy rejected connection"), BrowserProxyConnectionFailed, "отклонил соединение"),
+            (
+                PlaywrightError("Target page, context or browser has been closed"),
+                BrowserSessionClosed, "Браузер или его контекст закрыт",
+            ),
+        ):
+            self.page.goto.reset_mock()
+            self.page.request.head.reset_mock()
+            self.page.goto.side_effect = PlaywrightError(f": net::ERR_FAILED at {OZON_URL}")
+            self.page.request.head.side_effect = probe_error
+            with self.subTest(expected=expected), self.access(proxy=proxy, strict_access=True) as access:
+                with self.assertRaisesRegex(expected, detail) as caught:
+                    access.fetch(OZON_URL)
+            self.assertIs(type(caught.exception), expected)
+            self.assertEqual(self.page.goto.call_count, 3)
+            self.page.request.head.assert_called_once_with("https://example.com/", timeout=5_000, max_redirects=0)
+            if probe_error is None:
+                self.page.request.head.return_value.dispose.assert_called_once_with()
+
+    def test_ozon_err_failed_does_not_check_socks5_after_http_response(self):
+        request = Mock(frame=self.page.main_frame)
+        request.is_navigation_request.return_value = True
+
+        def navigate(*_args, **_kwargs):
+            capture_response = self.page.on.call_args.args[1]
+            capture_response(Mock(status=403, url=OZON_URL, request=request))
+            raise PlaywrightError(f": net::ERR_FAILED at {OZON_URL}")
+
+        self.page.goto.side_effect = navigate
+        with self.access(proxy={"server": "socks5://proxy.example:1080"}, strict_access=True) as access:
+            with self.assertRaisesRegex(BrowserFetchFailed, "ERR_FAILED") as caught:
+                access.fetch(OZON_URL)
+        self.assertIs(type(caught.exception), BrowserFetchFailed)
+        self.page.request.head.assert_not_called()
+
     def test_socks5_error_without_api_name_checks_upstream_greeting(self):
         self.page.goto.side_effect = PlaywrightError(f": net::ERR_SOCKS_CONNECTION_FAILED at {URL}")
         with (

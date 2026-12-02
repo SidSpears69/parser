@@ -15,7 +15,7 @@ from web_parser.browser_access.models import (
 )
 from web_parser.browser_access.proxy_health import http_proxy_gateway_status
 from web_parser.browser_access.session import BrowserSession
-from web_parser.network_errors import browser_interruption_reason
+from web_parser.network_errors import browser_interruption_reason, request_failure_reason
 from web_parser.socks5_relay import responds_to_socks5_greeting
 
 
@@ -34,8 +34,10 @@ _CONNECTION_RESET_ERROR = re.compile(
 _NAVIGATION_ABORT_ERROR = re.compile(
     rf"^{_NAVIGATION_ERROR_PREFIX}(?:NS_ERROR_ABORT|net::ERR_ABORTED)(?:\s|$)"
 )
+_GENERIC_NAVIGATION_ERROR = re.compile(rf"^{_NAVIGATION_ERROR_PREFIX}net::ERR_FAILED(?:\s|$)")
 _HTTP_RESPONSE_CODE_FAILURE = "net::ERR_HTTP_RESPONSE_CODE_FAILURE"
 _PROXY_CONNECT_TIMEOUT_SECONDS = 2
+_SOCKS5_CHECK_TIMEOUT_MS = 5_000
 
 
 @dataclass(slots=True)
@@ -201,6 +203,28 @@ class BrowserNavigation(BrowserSession):
             raise BrowserProxyConnectionFailed(
                 f"Прокси не открыл контрольный HTTPS-туннель (HTTP {status})."
             ) from error
+
+    def _check_socks5_after_failed_navigation(self, page: Page, state: NavigationState) -> bool:
+        """Check the same route independently of the marketplace."""
+        if (
+            state.document_statuses or state.error is None or not self._strict_access or self.proxy is None
+            or urlsplit(self.proxy["server"]).scheme != "socks5"
+            or not _GENERIC_NAVIGATION_ERROR.match(str(state.error))
+        ):
+            return False
+        self._check_cancelled()
+        try:
+            response = page.request.head("https://example.com/", timeout=_SOCKS5_CHECK_TIMEOUT_MS, max_redirects=0)
+        except PlaywrightError as error:
+            self._check_browser_interruption(error)
+            reason = request_failure_reason(error)
+            raise BrowserProxyConnectionFailed(
+                f"Контрольный HTTPS-запрос через SOCKS5 не выполнен. {reason}."
+            ) from error
+        with suppress(PlaywrightError):
+            response.dispose()
+        self._check_cancelled()
+        return True
 
     def _check_browser_interruption(self, error: PlaywrightError) -> None:
         self._check_cancelled()
