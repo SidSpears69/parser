@@ -76,7 +76,7 @@ class YandexMarketTests(unittest.TestCase):
         access.check_yandex_captcha.side_effect = YandexCaptchaDenied(None, "Обнаружена капча Яндекс Маркета.")
         with self.assertRaises(YandexCaptchaDenied):
             parse_yandex_search(access)
-        access.page.wait_for_selector.assert_called_once()
+        access.page.wait_for_function.assert_called_once()
         access.page.evaluate.assert_not_called()
 
 

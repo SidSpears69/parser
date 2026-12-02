@@ -22,11 +22,30 @@ _CARD_SELECTORS = (
     '[data-auto="snippet"]',
     'article:has([data-auto="snippet-title"])',
 )
-_EXTRACT_CARDS = """(selectors) => {
-    const groups = selectors.map(selector => [...document.querySelectorAll(selector)].slice(0, 6));
-    const selected = groups.findIndex(cards => cards.length > 0);
-    const cards = selected < 0 ? [] : groups[selected];
-    return cards.map(card => {
+_EMPTY_CHECK = """() => /ничего не найдено|товары не найдены|ничего не нашлось/i
+    .test(document.body?.innerText || '')"""
+_CARD_SELECTION = r"""
+    function selectCards(selectors) {
+        const excluded = [...document.querySelectorAll('[data-auto="scrollbox"]')].filter(block => {
+            const heading = block.querySelector('[data-zone-name="blockTitle"], header h2, header [role="heading"]');
+            const text = (heading?.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+            return text === 'товары с высоким рейтингом';
+        });
+        for (const [selected, selector] of selectors.entries()) {
+            const cards = [...document.querySelectorAll(selector)]
+                .filter(card => !excluded.some(block => block.contains(card)));
+            if (cards.length > 0) return {selected, cards};
+        }
+        return {selected: -1, cards: []};
+    }
+"""
+_READY_CHECK = "(selectors) => {" + _CARD_SELECTION + """
+    return selectCards(selectors).cards.some(card => card.getClientRects().length > 0)
+        || (""" + _EMPTY_CHECK + """)();
+}"""
+_EXTRACT_CARDS = "({selectors, limit}) => {" + _CARD_SELECTION + """
+    const {selected, cards} = selectCards(selectors);
+    return cards.slice(0, limit).map(card => {
         const fallbacks = selected > 0 ? ['карточки'] : [];
         const text = (field, candidates) => {
             for (let index = 0; index < candidates.length; index++) {
@@ -107,8 +126,6 @@ _EXTRACT_CARDS = """(selectors) => {
         };
     });
 }"""
-_EMPTY_CHECK = """() => /ничего не найдено|товары не найдены|ничего не нашлось/i
-    .test(document.body?.innerText || '')"""
 
 
 class YandexMarketError(RuntimeError):
@@ -206,11 +223,11 @@ def parse_yandex_search(
     page = access.page
     try:
         try:
-            page.wait_for_selector(", ".join(_CARD_SELECTORS), timeout=8_000)
+            page.wait_for_function(_READY_CHECK, arg=_CARD_SELECTORS, timeout=8_000)
         except PlaywrightTimeoutError:
             pass
         access.check_yandex_captcha()
-        raw_cards = page.evaluate(_EXTRACT_CARDS, _CARD_SELECTORS)
+        raw_cards = page.evaluate(_EXTRACT_CARDS, {"selectors": _CARD_SELECTORS, "limit": _RESULT_LIMIT})
         if not raw_cards:
             if page.evaluate(_EMPTY_CHECK):
                 return ()

@@ -13,6 +13,50 @@ from web_parser.yandex_market import parse_yandex_search
 
 
 class LayoutFallbackTests(unittest.TestCase):
+    def test_yandex_takes_first_six_products_after_high_rating_scrollbox(self) -> None:
+        def product_card(number: int, card_attributes: str) -> str:
+            return f"""
+                <article {card_attributes} data-zone-data='{{"price": 1200}}'>
+                    <a href="/product--item-{number}/123">
+                        <h3 data-auto="snippet-title">Товар {number}</h3>
+                        <img data-src="https://avatars.mds.yandex.net/get-mpic/123/{number}/orig">
+                    </a>
+                </article>
+            """
+
+        primary = 'data-zone-name="productSnippet"'
+        scrollbox = """
+            <div data-auto="scrollbox">
+                <header><div data-zone-name="blockTitle"><span>Товары с высоким рейтингом</span></div></header>
+                {cards}
+            </div>
+        """.format(cards="".join(product_card(number, primary) for number in range(90, 93)))
+        expected = [f"Товар {number}" for number in range(1, 7)]
+
+        with sync_playwright() as playwright:
+            browser = playwright.firefox.launch(headless=True)
+            try:
+                page = browser.new_page()
+                access = Mock(spec=BrowserPageAccess, page=page)
+                for attributes in (primary, 'data-auto="snippet"'):
+                    with self.subTest(attributes=attributes):
+                        results = "".join(product_card(number, attributes) for number in range(1, 9))
+                        page.set_content(f"<main>{scrollbox}</main>")
+                        page.evaluate(
+                            """html => {
+                                setTimeout(() => document.querySelector('main').insertAdjacentHTML('beforeend', html),
+                                    150);
+                            }""",
+                            results,
+                        )
+                        self.assertEqual([product.name for product in parse_yandex_search(access)], expected)
+
+                regular_cards = "".join(product_card(number, primary) for number in range(1, 9))
+                page.set_content(f"<main>{regular_cards}</main>")
+                self.assertEqual([product.name for product in parse_yandex_search(access)], expected)
+            finally:
+                browser.close()
+
     def test_yandex_optional_discount_does_not_trigger_layout_notice(self) -> None:
         with sync_playwright() as playwright:
             browser = playwright.firefox.launch(headless=True)
