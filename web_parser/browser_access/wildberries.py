@@ -13,7 +13,7 @@ from web_parser.browser_access.checks import (
     AUTH_OR_RATE_LIMIT_STATUSES, raise_if_captcha, retryable_status, validate_url,
 )
 from web_parser.browser_access.models import (
-    BrowserAccessDenied, BrowserAccessError, BrowserLoginRequired, BrowserProxyConnectionFailed,
+    BrowserAccessDenied, BrowserAccessError, BrowserFetchFailed, BrowserLoginRequired, BrowserProxyConnectionFailed,
 )
 from web_parser.browser_access.navigation import BrowserNavigation, NavigationState
 
@@ -170,9 +170,11 @@ class WildberriesBrowserSession(BrowserNavigation):
                     last_status, "в браузере не появился JSON товаров Wildberries.",
                 )
             self._check_http_proxy_after_reset(navigation)
-            raise BrowserAccessError(
-                f"В открытой выдаче Wildberries {last_problem}. Попыток: {self.attempts}."
-            )
+            message = f"В открытой выдаче Wildberries {last_problem}. Попыток: {self.attempts}."
+            if navigation.error is not None and not navigation.document_response_seen:
+                self._check_cancelled()
+                raise BrowserFetchFailed(message) from navigation.error
+            raise BrowserAccessError(message)
         finally:
             with suppress(PlaywrightError):
                 page.remove_listener("response", capture)

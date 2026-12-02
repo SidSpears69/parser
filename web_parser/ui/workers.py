@@ -11,7 +11,7 @@ from PySide6.QtCore import QThread, Signal
 
 from web_parser.browser_access import (
     BrowserAccessCancelled, BrowserAccessDenied, BrowserAccessError, BrowserCaptchaDenied,
-    BrowserLoginRequired, BrowserPageAccess, BrowserProxyAuthenticationRequired,
+    BrowserFetchFailed, BrowserLoginRequired, BrowserPageAccess, BrowserProxyAuthenticationRequired,
     BrowserProxyConnectionFailed, BrowserSessionClosed, YandexCaptchaDenied, browser_profile_dir,
 )
 from web_parser.browser_discovery import BrowserInstallation
@@ -22,7 +22,7 @@ from web_parser.ozon import OzonError, OzonLayoutError, OzonProduct, parse_ozon_
 from web_parser.product_links import ProductLinks, ProductLinksError, fetch_product_links
 from web_parser.proxy_pool import MARKETPLACES, ProxyPool, WalkProxyRoutes
 from web_parser.wildberries import (
-    WildberriesClient, WildberriesError, WildberriesLayoutError, WildberriesProduct,
+    WildberriesClient, WildberriesError, WildberriesLayoutError, WildberriesProduct, WildberriesRequestError,
 )
 from web_parser.yandex_market import (
     YandexMarketError, YandexMarketLayoutError, YandexMarketProduct, parse_yandex_search,
@@ -191,9 +191,14 @@ class BrowserWalkThread(QThread):
                         try:
                             return client.fetch(listing_url)
                         except WildberriesError as request_error:
-                            raise BrowserAccessError(
-                                f"{browser_error} Резервный HTTP-запрос: {request_error}"
-                            ) from request_error
+                            fallback_message = f"{browser_error} Резервный HTTP-запрос: {request_error}"
+                            if isinstance(request_error, WildberriesRequestError):
+                                cause = request_error.__cause__
+                                if isinstance(cause, Exception) and browser_interruption_reason(cause) is not None:
+                                    raise BrowserSessionClosed(fallback_message) from request_error
+                                if route and isinstance(browser_error, BrowserFetchFailed):
+                                    raise BrowserProxyConnectionFailed(fallback_message) from request_error
+                            raise BrowserAccessError(fallback_message) from request_error
                     return client.parse_document(document)
 
                 for product in self.links:

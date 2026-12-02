@@ -12,7 +12,7 @@ class BrowserFetchFailed(BrowserAccessError):
 
 
 class BrowserProxyConnectionFailed(BrowserFetchFailed):
-    """The browser could not connect to the configured proxy server."""
+    """A transport failure prevented a request from completing through the proxy."""
 
 
 class BrowserProxyAuthenticationRequired(BrowserFetchFailed):

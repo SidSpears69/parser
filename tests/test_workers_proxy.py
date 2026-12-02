@@ -15,6 +15,7 @@ from web_parser.ozon import OzonError
 from web_parser.product_links import ProductLinks
 from web_parser.proxy_pool import ProxyPool
 from web_parser.ui.workers import BrowserWalkThread
+from web_parser.wildberries import WildberriesHTTPError, WildberriesRequestError
 
 
 class MarketplaceRoutesTests(unittest.TestCase):
@@ -155,6 +156,36 @@ class MarketplaceRoutesTests(unittest.TestCase):
         self.assertEqual((worker.loaded, worker.failed), (3, 0))
         self.assertEqual(self.wildberries_requests, [(product.wildberries_url, self.local_relay)])
         self.assertIn((product.product_id, "Wildberries", self.second_proxy), self.image_routes)
+
+    def test_wildberries_switches_proxy_after_navigation_and_http_transport_fail(self):
+        first, second = self.links
+        self.failures[first.wildberries_url, self.first_proxy] = BrowserFetchFailed("NS_ERROR_ABORT")
+        with patch(
+            "web_parser.ui.workers.WildberriesClient.fetch",
+            side_effect=WildberriesRequestError("Поиск Wildberries", "ошибка сетевого запроса Playwright"),
+        ) as fallback:
+            worker = self._walk()
+
+        fallback.assert_called_once_with(first.wildberries_url)
+        self.assertEqual((worker.loaded, worker.failed), (6, 0))
+        self.assertEqual([visit for visit in self.visited if visit[0] in (
+            first.wildberries_url, second.wildberries_url,
+        )], [
+            (first.wildberries_url, self.first_proxy), (first.wildberries_url, self.second_proxy),
+            (second.wildberries_url, self.second_proxy),
+        ])
+
+    def test_wildberries_http_denial_after_navigation_failure_stays_on_route(self):
+        product = self.links[0]
+        self.failures[product.wildberries_url, self.first_proxy] = BrowserFetchFailed("NS_ERROR_ABORT")
+        with patch(
+            "web_parser.ui.workers.WildberriesClient.fetch",
+            side_effect=WildberriesHTTPError("Поиск Wildberries", 403),
+        ):
+            worker = self._walk((product,))
+
+        self.assertEqual((worker.loaded, worker.failed), (2, 1))
+        self.assertEqual([route for url, route in self.visited if url == product.wildberries_url], [self.first_proxy])
 
     def test_wildberries_498_tries_next_proxy_and_remembers_it(self):
         first, second = self.links

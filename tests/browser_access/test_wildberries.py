@@ -5,7 +5,7 @@ from unittest.mock import Mock, patch
 from playwright.sync_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
 
 from web_parser.browser_access import (
-    BrowserAccessDenied, BrowserAccessError, BrowserCaptchaDenied, BrowserProxyConnectionFailed,
+    BrowserAccessDenied, BrowserAccessError, BrowserCaptchaDenied, BrowserFetchFailed, BrowserProxyConnectionFailed,
 )
 
 from .base import WILDBERRIES_BRAND_URL, WILDBERRIES_URL, BrowserAccessTestCase
@@ -263,6 +263,14 @@ class WildberriesBrowserTests(BrowserAccessTestCase):
                 access.fetch_wildberries_json(WILDBERRIES_URL)
         self.page.wait_for_timeout.assert_not_called()
 
+    def test_wildberries_navigation_abort_without_http_response_is_fetch_failure(self):
+        self.page.goto.side_effect = PlaywrightError(": NS_ERROR_ABORT")
+        proxy = {"server": "socks5://proxy.example:1080"}
+        with self.access(proxy=proxy, strict_access=True) as access:
+            with self.assertRaisesRegex(BrowserFetchFailed, "NS_ERROR_ABORT.*Попыток: 3"):
+                access.fetch_wildberries_json(WILDBERRIES_URL)
+        self.assertEqual(self.page.goto.call_count, 3)
+
     def test_wildberries_reset_classifies_confirmed_http_proxy_gateway_failure(self):
         proxy = {"server": "http://proxy.example:8080"}
         for status in (502, 200, 407, None):
@@ -275,7 +283,7 @@ class WildberriesBrowserTests(BrowserAccessTestCase):
             ):
                 with self.assertRaises(BrowserAccessError) as caught:
                     access.fetch_wildberries_json(WILDBERRIES_URL)
-                expected = BrowserProxyConnectionFailed if status == 502 else BrowserAccessError
+                expected = BrowserProxyConnectionFailed if status == 502 else BrowserFetchFailed
                 self.assertIs(type(caught.exception), expected)
                 self.assertEqual(self.page.goto.call_count, 3)
                 probe.assert_called_once_with(proxy)
@@ -295,6 +303,7 @@ class WildberriesBrowserTests(BrowserAccessTestCase):
             patch("web_parser.browser_access.navigation.http_proxy_gateway_status") as probe,
             self.access(attempts=1, proxy=proxy, strict_access=True) as access,
         ):
-            with self.assertRaisesRegex(BrowserAccessError, "ERR_CONNECTION_RESET"):
+            with self.assertRaisesRegex(BrowserAccessError, "ERR_CONNECTION_RESET") as caught:
                 access.fetch_wildberries_json(WILDBERRIES_URL)
+            self.assertNotIsInstance(caught.exception, BrowserFetchFailed)
         probe.assert_not_called()
