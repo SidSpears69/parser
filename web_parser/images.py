@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from hashlib import sha256
 import os
@@ -52,6 +52,10 @@ class ImageRequestContextClosed(ImageDownloadError):
 class _ImageRequestFailed(ImageDownloadError):
     """The photo request exhausted its HTTP and network attempts."""
 
+    def __init__(self, message: str, *, network_error: bool) -> None:
+        super().__init__(message)
+        self.network_error = network_error
+
 
 class ProductWithImage(Protocol):
     image_url: str
@@ -72,6 +76,7 @@ class ImageFailure:
     position: int
     source_url: str
     reason: str
+    network_error: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,16 +149,18 @@ class ImageStore:
         if self._cancel_requested():
             raise ImageDownloadCancelled("Загрузка фотографий остановлена.")
 
-    def _download(self, url: str, marketplace: str, referer: str) -> tuple[bytes, str]:
+    def _download(
+        self, url: str, marketplace: str, referer: str, *, attempts: int, allow_fallback: bool,
+    ) -> tuple[bytes, str]:
         _check_image_url(url, marketplace)
         try:
-            return self._download_from(self._request_provider, url, marketplace, referer)
+            return self._download_from(self._request_provider, url, marketplace, referer, attempts=attempts)
         except _ImageRequestFailed as primary_error:
-            if self._fallback_request_provider is None:
+            if not allow_fallback or self._fallback_request_provider is None:
                 raise
             try:
                 return self._download_from(
-                    self._fallback_request_provider, url, marketplace, referer,
+                    self._fallback_request_provider, url, marketplace, referer, attempts=attempts,
                 )
             except ImageDownloadCancelled:
                 raise
@@ -165,11 +172,13 @@ class ImageStore:
 
     def _download_from(
         self, request_provider: Callable[[], APIRequestContext],
-        url: str, marketplace: str, referer: str,
+        url: str, marketplace: str, referer: str, *, attempts: int,
     ) -> tuple[bytes, str]:
         last_problem = "Не удалось загрузить фото."
-        for attempt in range(_ATTEMPTS):
+        network_error = False
+        for attempt in range(attempts):
             self._check_cancelled()
+            network_error = False
             response = None
             try:
                 response = request_provider().get(
@@ -203,6 +212,7 @@ class ImageStore:
                 if browser_interruption_reason(error) is not None:
                     self._check_cancelled()
                     raise ImageRequestContextClosed("Браузер или его контекст закрыт при загрузке фото.") from error
+                network_error = True
                 last_problem = f"Не удалось загрузить фото по сети: {request_failure_reason(error)}."
             finally:
                 if response is not None:
@@ -210,9 +220,9 @@ class ImageStore:
                         response.dispose()
                     except PlaywrightError:
                         pass
-            if attempt + 1 < _ATTEMPTS:
+            if attempt + 1 < attempts:
                 self._sleep(1)
-        raise _ImageRequestFailed(last_problem)
+        raise _ImageRequestFailed(last_problem, network_error=network_error)
 
     @staticmethod
     def _save(path: Path, payload: bytes) -> None:
@@ -241,24 +251,46 @@ class ImageStore:
         products: Sequence[ProductWithImage], referer: str,
     ) -> ImageBatch:
         """Save each main photo independently and report partial failures."""
+        photos = enumerate((product.image_url for product in products), 1)
+        return self._save_images(site, product_id, marketplace, photos, referer, attempts=_ATTEMPTS)
+
+    def retry_network_failures(
+        self, site: str, product_id: str, marketplace: str, batch: ImageBatch, referer: str,
+    ) -> ImageBatch:
+        """Give failed network requests one more chance on this route."""
+        photos = ((failure.position, failure.source_url) for failure in batch.failed if failure.network_error)
+        retried = self._save_images(site, product_id, marketplace, photos, referer, attempts=1, allow_fallback=False)
+        remaining = (failure for failure in batch.failed if not failure.network_error)
+        return ImageBatch(
+            tuple(sorted((*batch.saved, *retried.saved), key=lambda image: image.position)),
+            tuple(sorted((*remaining, *retried.failed), key=lambda failure: failure.position)),
+        )
+
+    def _save_images(
+        self, site: str, product_id: str, marketplace: str, photos: Iterable[tuple[int, str]],
+        referer: str, *, attempts: int, allow_fallback: bool = True,
+    ) -> ImageBatch:
         if site not in SITES or marketplace not in _MARKETPLACES or not product_id:
             raise ValueError("Неизвестный сайт, маркетплейс или ID товара.")
         folder = self.root / site / "images" / _safe_product_id(product_id) / _MARKETPLACES[marketplace]
         saved: list[SavedImage] = []
         failed: list[ImageFailure] = []
-        for position, product in enumerate(products, 1):
+        for position, url in photos:
             self._check_cancelled()
             try:
-                payload, extension = self._download(product.image_url, marketplace, referer)
+                payload, extension = self._download(
+                    url, marketplace, referer, attempts=attempts, allow_fallback=allow_fallback,
+                )
                 path = folder / f"{position}{extension}"
                 self._check_cancelled()
                 self._save(path, payload)
             except (ImageDownloadCancelled, ImageRequestContextClosed):
                 raise
             except ImageDownloadError as error:
-                failed.append(ImageFailure(position, product.image_url, str(error)))
+                network_error = isinstance(error, _ImageRequestFailed) and error.network_error
+                failed.append(ImageFailure(position, url, str(error), network_error=network_error))
             else:
                 saved.append(SavedImage(
-                    product_id, marketplace, position, product.image_url, path, len(payload),
+                    product_id, marketplace, position, url, path, len(payload),
                 ))
         return ImageBatch(tuple(saved), tuple(failed))

@@ -1,10 +1,11 @@
 """FTP export handoff and status on a site tab."""
 
+from pathlib import Path
 from unittest.mock import patch
 
 from web_parser.browser_access import BrowserFetchFailed, PageSnapshot
 from web_parser.ftp_export import FTPExportError, FTPExportResult
-from web_parser.images import ImageBatch, ImageFailure
+from web_parser.images import ImageBatch, ImageFailure, ImageStore, SavedImage
 from web_parser.product_links import ProductLinks
 from web_parser.ui import SITES
 from web_parser.wildberries import WildberriesError
@@ -115,3 +116,22 @@ class FTPPageTests(UiTestCase):
         self.assertIn("Загружено: 3; ошибок: 0", self.page.run_status.text())
         self.assertIn("ошибок фото: 1", self.page.run_status.text())
         self._assert_ftp_skipped(upload)
+
+    def test_ftp_receives_photo_recovered_by_deferred_retry(self):
+        marketplace = "Яндекс Маркет"
+        image_url = "https://avatars.mds.yandex.net/get-mpic/123/photo/orig"
+        incomplete = ImageBatch((), (ImageFailure(1, image_url, "Сетевой сбой", network_error=True),))
+        photo = SavedImage("1473", marketplace, 1, image_url, Path("photo.jpg"), 10)
+        empty = ImageBatch((), ())
+        with patch("web_parser.ui.workers.ImageStore", autospec=ImageStore) as store_class:
+            store = store_class.return_value
+            store.save_products.side_effect = (empty, empty, incomplete)
+            store.retry_network_failures.return_value = ImageBatch((photo,), ())
+            upload = self._walk(lambda *_args, **_kwargs: FTPExportResult("/exports/processed_products.json", 1, 1))
+
+        store.retry_network_failures.assert_called_once_with(
+            SITES[0], "1473", marketplace, incomplete, "https://market.example/search",
+        )
+        upload.assert_called_once()
+        self.assertEqual(upload.call_args.args[3][("1473", marketplace)], (photo,))
+        self.assertNotIn("Сетевой сбой", self.page.log.editor.toPlainText())

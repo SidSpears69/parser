@@ -159,6 +159,31 @@ class ImageStoreTests(unittest.TestCase):
         self.assertIn("ECONNREFUSED", failed.failed[0].reason)
         self.assertNotIn("secret", failed.failed[0].reason)
 
+    def test_deferred_retry_recovers_only_network_failures(self):
+        other_photo = YANDEX_IMAGE + "?photo=2"
+        forbidden_photo = YANDEX_IMAGE + "?photo=3"
+        referer = "https://market.yandex.ru/search?text=rope"
+        self.request.get.side_effect = [
+            *[PlaywrightError("Socks5 proxy rejected connection") for _ in range(3)],
+            response(other_photo, JPEG), response(forbidden_photo, b"", status=403),
+            response(YANDEX_IMAGE, AVIF),
+        ]
+        batch = self.store.save_products(
+            "sail-master.ru", "1476", "Яндекс Маркет",
+            [Product(YANDEX_IMAGE), Product(other_photo), Product(forbidden_photo)], referer,
+        )
+        self.assertIn("SOCKS5-прокси отклонил соединение", batch.failed[0].reason)
+        self.assertEqual(self.request.get.call_count, 5)
+
+        completed = self.store.retry_network_failures("sail-master.ru", "1476", "Яндекс Маркет", batch, referer)
+
+        self.assertEqual(self.request.get.call_count, 6)
+        self.assertEqual(self.request.get.call_args.args[0], YANDEX_IMAGE)
+        self.assertEqual(
+            [(image.position, image.path.read_bytes()) for image in completed.saved], [(1, AVIF), (2, JPEG)],
+        )
+        self.assertEqual(completed.failed, (batch.failed[1],))
+
     def test_closed_request_context_stops_batch_without_retries_or_fallback(self):
         fallback = Mock()
         sleep = Mock()
