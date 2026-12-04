@@ -420,8 +420,9 @@ class MarketplaceRoutesTests(unittest.TestCase):
         self.assertTrue(any(url == second.yandex_market_url for url, _ in self.visited))
         self.assertEqual(len(failures), 1)
         self.assertIn("капч", failures[0][-1].lower())
-        self.assertIn("Загружено страниц: 5 из 6", worker.ftp_skip_reason or "")
-        export.assert_not_called()
+        self.assertIsNone(worker.ftp_skip_reason)
+        export.assert_called_once()
+        self.assertEqual(export.call_args.kwargs["preserve_product_ids"], frozenset({first.product_id}))
 
     def test_yandex_captcha_switches_to_next_proxy_or_direct(self):
         product = self.links[0]

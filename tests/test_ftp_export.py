@@ -1,5 +1,6 @@
 """FTP export layout and publication checks without an external server."""
 
+from dataclasses import replace
 from datetime import datetime, timezone
 from decimal import Decimal
 from ftplib import error_perm
@@ -71,6 +72,16 @@ class MemoryFTP:
         if callback is not None:
             callback(payload)
         self.files[path] = payload
+
+    def retrbinary(self, command, callback):
+        path = self._path(command.removeprefix("RETR "))
+        if path not in self.files:
+            raise error_perm("550 missing file")
+        callback(self.files[path])
+
+    def nlst(self):
+        prefix = f"{self.current.rstrip('/')}/"
+        return [path for path in self.files if path.startswith(prefix) and "/" not in path[len(prefix):]]
 
     def rename(self, source, target):
         old = self._path(source)
@@ -203,6 +214,82 @@ class FTPExportTests(unittest.TestCase):
         self.assertIn("Ozon, ID 1473, №1", str(caught.exception))
         self.assertIn("FTP 550", str(caught.exception))
         self.assertNotIn(SETTINGS["password"], str(caught.exception))
+
+    def test_partial_export_merges_complete_products_with_previous_rows_and_photo_paths(self):
+        fake = MemoryFTP()
+        old_link = self.links[0]
+        updated_link = replace(old_link, product_id="1474")
+        failed_new_link = replace(old_link, product_id="1475")
+        new_ozon_product = replace(self.ozon, name="Новое название")
+        new_path = self.root / SITE / "images" / "1474" / "ozon" / "1.jpg"
+        new_path.parent.mkdir(parents=True)
+        new_path.write_bytes(b"\xff\xd8\xffnew photo")
+        images = {**self.images, ("1474", "Ozon"): (
+            SavedImage("1474", "Ozon", 1, new_ozon_product.image_url, new_path, new_path.stat().st_size),
+        )}
+        results = {
+            "Ozon": {"1473": (new_ozon_product,), "1474": (new_ozon_product,)},
+            "Wildberries": {"1474": (self.wildberries,)},
+            "Яндекс Маркет": {"1474": ()},
+        }
+        previous_results = {**self.results, "Ozon": {"1473": (self.ozon,), "1474": (self.ozon,)}}
+        with patch("web_parser.ftp_export.FTP", return_value=fake):
+            first = export_run(
+                SITE, (old_link, updated_link), previous_results, self.images, SETTINGS, image_root=self.root,
+            )
+            previous, previous_updated = json.loads(fake.files[first.remote_json])["products"]
+            old_path = f"/exports/{previous['marketplaces']['ozon']['products'][0]['image_path']}"
+            previous_photo = fake.files[old_path]
+            fake.current = "/"
+            mixed = export_run(
+                SITE, (replace(old_link, ozon_url="https://ozon.example/changed"), updated_link, failed_new_link),
+                results, images, SETTINGS, image_root=self.root, preserve_product_ids=frozenset({"1473", "1475"}),
+            )
+
+        preserved, updated = json.loads(fake.files[mixed.remote_json])["products"]
+        self.assertEqual(preserved, previous)
+        self.assertEqual(fake.files[old_path], previous_photo)
+        self.assertEqual(updated["id"], "1474")
+        self.assertNotEqual(updated, previous_updated)
+        fresh_product = updated["marketplaces"]["ozon"]["products"][0]
+        self.assertEqual(fresh_product["name"], new_ozon_product.name)
+        self.assertEqual(fake.files[f"/exports/{fresh_product['image_path']}"], new_path.read_bytes())
+        self.assertEqual(updated["marketplaces"]["yandex_market"]["status"], "ok")
+        self.assertEqual((mixed.products, mixed.preserved_products, mixed.omitted_products), (2, 1, 1))
+        self.assertEqual(mixed.uploaded_images, 1)
+
+    def test_first_partial_export_publishes_only_complete_products(self):
+        fake = MemoryFTP()
+        link, = self.links
+        with patch("web_parser.ftp_export.FTP", return_value=fake):
+            result = export_run(
+                SITE, (link, replace(link, product_id="1474")), self.results, self.images, SETTINGS,
+                image_root=self.root, preserve_product_ids=frozenset({"1474"}),
+            )
+
+        rows = json.loads(fake.files[result.remote_json])["products"]
+        self.assertEqual([row["id"] for row in rows], [link.product_id])
+        self.assertEqual((result.preserved_products, result.omitted_products), (0, 1))
+
+    def test_partial_export_leaves_unreadable_previous_publication_in_place(self):
+        fake = MemoryFTP()
+        published = "/exports/processed_products.json"
+        previous = b"previous publication"
+        fake.files[published] = previous
+        link, = self.links
+        for read_error in (None, error_perm("550 forbidden")):
+            with (
+                self.subTest(read_error=read_error),
+                patch.object(fake, "retrbinary", wraps=fake.retrbinary, side_effect=read_error),
+                patch("web_parser.ftp_export.FTP", return_value=fake),
+            ):
+                with self.assertRaises(FTPExportError):
+                    export_run(
+                        SITE, (link, replace(link, product_id="1474")), self.results, self.images, SETTINGS,
+                        image_root=self.root, preserve_product_ids=frozenset({"1474"}),
+                    )
+                self.assertEqual(fake.files[published], previous)
+                self.assertFalse(any(command.startswith("RENAME ") for command in fake.commands))
 
     def test_retries_one_broken_transfer_before_publishing_json(self):
         class BrokenFirstTransfer(MemoryFTP):

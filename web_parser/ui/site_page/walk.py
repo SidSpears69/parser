@@ -289,9 +289,15 @@ class SiteWalkPage(SiteLinksPage):
         if not self._shutting_down:
             if thread.ftp_result is not None:
                 result = thread.ftp_result
+                summary = (
+                    f"Обновлено: {result.products - result.preserved_products} ID. "
+                    f"Сохранено прежних: {result.preserved_products}. "
+                    f"Пропущено без предыдущих данных: {result.omitted_products}."
+                    if result.preserved_products or result.omitted_products else
+                    f"Выгружено: {result.products} ID."
+                )
                 self.ftp_status.setText(
-                    f"Выгружено: {result.products} ID, {result.uploaded_images} фото; "
-                    f"JSON: {_soft_wrap(result.remote_json)}"
+                    f"{summary} Загружено фото: {result.uploaded_images}. JSON: {_soft_wrap(result.remote_json)}"
                 )
             elif thread.ftp_error is not None:
                 self.ftp_status.setText(f"Ошибка выгрузки: {thread.ftp_error}")

@@ -100,11 +100,31 @@ class FTPPageTests(UiTestCase):
         self.assertIn("Резервный HTTP-запрос: Не удалось получить данные Wildberries.", log)
         self._assert_ftp_skipped(upload)
 
-    def test_partial_results_keep_previous_publication(self):
-        upload = self._walk(failed_urls=(self.page.product_links[0].ozon_url,))
-        self.assertIn("Загружено: 2; ошибок: 1", self.page.run_status.text())
-        self.assertTrue(self.page.wildberries_results["1473"])
-        self._assert_ftp_skipped(upload)
+    def test_partial_export_preserves_only_the_product_with_a_page_or_photo_failure(self):
+        failed_product, = self.page.product_links
+        self._load_links(self.page, [failed_product, ProductLinks(
+            "1474", "https://ozon.example/1474", "https://wb.example/1474", "https://market.example/1474",
+        )])
+        empty = ImageBatch((), ())
+        incomplete = ImageBatch((), (ImageFailure(1, "https://images.example/product.jpg", "Сбой загрузки"),))
+
+        def image_failure(_site, product_id, marketplace, _products, _url):
+            return incomplete if (product_id, marketplace) == (failed_product.product_id, "Ozon") else empty
+
+        for failed_urls, save_products in (((failed_product.ozon_url,), lambda *_args: empty), ((), image_failure)):
+            with (
+                self.subTest(failed_urls=failed_urls),
+                patch("web_parser.ui.workers.ImageStore.save_products", side_effect=save_products),
+            ):
+                upload = self._walk(
+                    lambda *_args, **_kwargs: FTPExportResult("/exports/processed_products.json", 0, 2, 1),
+                    failed_urls=failed_urls,
+                )
+                upload.assert_called_once()
+                self.assertEqual(
+                    upload.call_args.kwargs["preserve_product_ids"], frozenset({failed_product.product_id}),
+                )
+                self.assertIn("Обновлено: 1 ID. Сохранено прежних: 1", self.page.ftp_status.text())
 
     def test_missing_photo_keeps_previous_publication_after_successful_pages(self):
         incomplete = ImageBatch((), (ImageFailure(1, "https://images.example/product.jpg", "Сбой загрузки"),))

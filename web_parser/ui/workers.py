@@ -83,6 +83,7 @@ class BrowserWalkThread(QThread):
         self.wildberries_results: dict[str, tuple[WildberriesProduct, ...]] = {}
         self.yandex_results: dict[str, tuple[YandexMarketProduct, ...]] = {}
         self.saved_images: dict[tuple[str, str], tuple[SavedImage, ...]] = {}
+        self._completed_pages: set[tuple[str, str]] = set()
         self.image_failures = 0
         self.ftp_result: FTPExportResult | None = None
         self.ftp_error: str | None = None
@@ -431,7 +432,10 @@ class BrowserWalkThread(QThread):
             self.error = f"{stage}. {reason}"
 
     def _record_images(self, product_id: str, marketplace: str, batch: ImageBatch) -> None:
-        self.saved_images[(product_id, marketplace)] = batch.saved
+        key = (product_id, marketplace)
+        self.saved_images[key] = batch.saved
+        if not batch.failed:
+            self._completed_pages.add(key)
         for failure in batch.failed:
             self.image_failures += 1
             self.image_failed.emit(
@@ -445,10 +449,13 @@ class BrowserWalkThread(QThread):
         settings = self.ftp_settings
         if settings is None or not self.ftp_configured:
             return
-        # Publication replaces the entire snapshot, including its photo references.
-        if self.loaded != total or self.image_failures:
+        preserve_product_ids = frozenset(
+            link.product_id for link in self.links
+            if any((link.product_id, marketplace) not in self._completed_pages for marketplace in MARKETPLACES)
+        )
+        if len(preserve_product_ids) == len(self.links):
             self.ftp_skip_reason = (
-                f"Загружено страниц: {self.loaded} из {total}. "
+                f"Нет товаров, собранных полностью. Загружено страниц: {self.loaded} из {total}. "
                 f"Ошибок загрузки фото: {self.image_failures}."
             )
             return
@@ -457,9 +464,6 @@ class BrowserWalkThread(QThread):
             "Wildberries": self.wildberries_results,
             "Яндекс Маркет": self.yandex_results,
         }
-        if not any(products for marketplace in results.values() for products in marketplace.values()):
-            self.ftp_skip_reason = "Нет собранных товаров."
-            return
         self.ftp_upload_started.emit()
 
         def export_cancel_requested() -> bool:
@@ -470,6 +474,7 @@ class BrowserWalkThread(QThread):
             self.ftp_result = export_run(
                 self.site, self.links, results, self.saved_images, settings,
                 cancel_requested=export_cancel_requested,
+                preserve_product_ids=preserve_product_ids,
             )
         except FTPExportCancelled:
             self.cancelled = True

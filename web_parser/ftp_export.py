@@ -28,6 +28,8 @@ _MARKETPLACES = (
     ("yandex_market", "Яндекс Маркет", "yandex_market_url"),
 )
 _Product = OzonProduct | WildberriesProduct | YandexMarketProduct
+_JSON_NAME = "processed_products.json"
+_MAX_PREVIOUS_JSON_BYTES = 64 * 1024 * 1024
 
 
 class FTPExportError(RuntimeError):
@@ -81,6 +83,8 @@ class FTPExportResult:
     remote_json: str
     uploaded_images: int
     products: int
+    preserved_products: int = 0
+    omitted_products: int = 0
 
 
 def _path_parts(path: str) -> tuple[bool, tuple[str, ...]]:
@@ -181,9 +185,46 @@ def _enter_directory(ftp: FTP, home: str, absolute: bool, parts: tuple[str, ...]
             ftp.cwd(part)
 
 
+def _read_previous_products(
+    ftp: FTP, site: str, check_cancelled: Callable[[], None],
+) -> dict[str, dict[str, Any]]:
+    payload = BytesIO()
+
+    def receive(block: bytes) -> None:
+        check_cancelled()
+        if payload.tell() + len(block) > _MAX_PREVIOUS_JSON_BYTES:
+            raise FTPExportError("Предыдущий JSON на FTP превышает допустимый размер 64 МБ.")
+        payload.write(block)
+
+    try:
+        ftp.retrbinary(f"RETR {_JSON_NAME}", receive)
+    except error_perm as error:
+        # 550 also means access denied. Confirm absence in the base directory.
+        if not str(error).startswith("550 ") or any(
+            name.rstrip("/").rsplit("/", 1)[-1] == _JSON_NAME for name in ftp.nlst()
+        ):
+            raise
+        return {}
+    try:
+        document = json.loads(payload.getvalue())
+    except (ValueError, RecursionError) as error:
+        raise FTPExportError("Предыдущий JSON на FTP не удалось прочитать.") from error
+    if not isinstance(document, dict) or document.get("site") != site or not isinstance(document.get("products"), list):
+        raise FTPExportError("Предыдущий JSON на FTP относится к другому сайту или имеет неверный формат.")
+    products: dict[str, dict[str, Any]] = {}
+    for row in document["products"]:
+        if not isinstance(row, dict):
+            raise FTPExportError("В предыдущем JSON на FTP найден неверный формат записи товара.")
+        product_id = row.get("id")
+        if not isinstance(product_id, str) or not product_id or product_id in products:
+            raise FTPExportError("В предыдущем JSON на FTP найден неверный или повторяющийся ID товара.")
+        products[product_id] = row
+    return products
+
+
 def _publish_json(ftp: FTP, run_id: str) -> None:
     temporary = f".processed_products.json.uploading-{run_id}"
-    final = "processed_products.json"
+    final = _JSON_NAME
     backup = f".processed_products.json.backup-{run_id}"
     try:
         ftp.rename(temporary, final)
@@ -213,8 +254,9 @@ def export_run(
     settings: Mapping[str, object],
     *, image_root: Path = DEFAULT_IMAGE_ROOT,
     cancel_requested: Callable[[], bool] = lambda: False,
+    preserve_product_ids: frozenset[str] = frozenset(),
 ) -> FTPExportResult:
-    """Upload photos to a new run directory, then publish processed_products.json."""
+    """Upload new photos and preserve previously published rows for failed products."""
     if site not in SITES:
         raise FTPExportError("Неизвестный сайт для выгрузки.")
     host = settings.get("host")
@@ -239,7 +281,11 @@ def export_run(
     absolute, base = _path_parts(remote_path)
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S") + "-" + uuid4().hex[:8]
     image_directory = f"images/{run_id}"
-    photos = tuple(image for batch in saved_images.values() for image in batch)
+    updated_links = tuple(link for link in links if link.product_id not in preserve_product_ids)
+    if preserve_product_ids and not updated_links:
+        raise FTPExportError("Нет товаров, собранных полностью для частичной выгрузки.")
+    updated_images = {key: batch for key, batch in saved_images.items() if key[0] not in preserve_product_ids}
+    photos = tuple(image for batch in updated_images.values() for image in batch)
     uploaded = 0
 
     def check_cancelled(_block: bytes | None = None) -> None:
@@ -275,12 +321,22 @@ def export_run(
                 uploaded += 1
             check_cancelled()
             document = build_document(
-                site, links, results, saved_images,
+                site, updated_links, results, updated_images,
                 image_root=image_root, image_directory=image_directory,
             )
-            payload = (json.dumps(document, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
             stage = "подготовка каталога JSON"
             _enter_directory(ftp, home, absolute, base)
+            preserved = omitted = 0
+            if preserve_product_ids:
+                stage = "чтение предыдущего JSON"
+                previous = _read_previous_products(ftp, site, check_cancelled)
+                rows = {row["id"]: row for row in document["products"]}
+                rows.update({product_id: previous[product_id] for product_id in preserve_product_ids & previous.keys()})
+                document["products"] = [rows[link.product_id] for link in links if link.product_id in rows]
+                preserved = len(document["products"]) - len(updated_links)
+                omitted = len(links) - len(document["products"])
+            payload = (json.dumps(document, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+            check_cancelled()
             stage = "передача временного JSON"
             ftp.storbinary(
                 f"STOR .processed_products.json.uploading-{run_id}", BytesIO(payload),
@@ -291,8 +347,8 @@ def export_run(
             publishing = True
             _publish_json(ftp, run_id)
             prefix = f"{home.rstrip('/')}/" if not base else "/" if absolute else ""
-            remote_json = prefix + "/".join((*base, "processed_products.json"))
-            return FTPExportResult(remote_json, uploaded, len(document["products"]))
+            remote_json = prefix + "/".join((*base, _JSON_NAME))
+            return FTPExportResult(remote_json, uploaded, len(document["products"]), preserved, omitted)
         except FTPExportError:
             raise
         except error_perm as error:
