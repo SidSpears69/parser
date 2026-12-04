@@ -128,6 +128,7 @@ class SiteWalkPage(SiteLinksPage):
         thread.ftp_upload_started.connect(self._walk_ftp_upload_started)
         thread.browser_notice.connect(self._walk_browser_notice)
         thread.browser_launch_notice.connect(self._walk_browser_launch_notice)
+        thread.walk_timed_out.connect(self._walk_timed_out)
         thread.finished.connect(self._walk_finished)
         thread.start()
         self._update_links_controls()
@@ -185,6 +186,14 @@ class SiteWalkPage(SiteLinksPage):
     def _walk_browser_launch_notice(self, message: str) -> None:
         if not self._shutting_down:
             self.run_status.setText(_soft_wrap(message))
+
+    @Slot(str)
+    def _walk_timed_out(self, message: str) -> None:
+        if not self._shutting_down:
+            self.state_label.setText("Остановка по тайм-ауту")
+            self.run_status.setText(message)
+            self.log.append_error("", "", message)
+            self._update_browser_controls()
 
     @Slot(str, str, int)
     def _walk_route_changed(self, product_id: str, marketplace: str, route: int) -> None:
@@ -289,6 +298,8 @@ class SiteWalkPage(SiteLinksPage):
                 self.log.append_error("", "", f"FTP: {thread.ftp_error}")
             elif self._emergency_stopped:
                 self.ftp_status.setText("Выгрузка не выполнена: аварийная остановка.")
+            elif thread.timeout_error and thread.ftp_configured:
+                self.ftp_status.setText("Выгрузка не завершена: превышено время ожидания обхода.")
             elif thread.cancelled:
                 self.ftp_status.setText("Выгрузка не завершена: обход остановлен.")
             elif thread.ftp_skip_reason or (thread.error and thread.ftp_configured):
@@ -301,6 +312,9 @@ class SiteWalkPage(SiteLinksPage):
             if self._emergency_stopped:
                 self.state_label.setText("Аварийная остановка")
                 self.run_status.setText("Структура выдачи изменилась. Запуски и расписания отключены.")
+            elif thread.timeout_error:
+                self.state_label.setText("Ошибка")
+                self.run_status.setText(thread.timeout_error)
             elif thread.error:
                 self.state_label.setText("Ошибка")
                 self.run_status.setText(f"Не удалось выполнить обход: {thread.error}")

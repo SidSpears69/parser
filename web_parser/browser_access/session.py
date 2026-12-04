@@ -14,6 +14,7 @@ from playwright.sync_api import Page, Playwright
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError, sync_playwright
 from playwright_stealth import Stealth
 
+from web_parser.browser_access.driver import driver_interrupt
 from web_parser.browser_access.models import BrowserAccessCancelled, BrowserAccessError
 from web_parser.browser_access.profiles import archive_yandex_saved_tabs, retry_yandex_profile
 from web_parser.browser_discovery import BrowserInstallation
@@ -93,6 +94,7 @@ class BrowserSession:
         playwright: Playwright | None = None,
         strict_access: bool = False,
         on_interruption: Callable[[str], None] | None = None,
+        on_driver_started: Callable[[Callable[[], None]], None] | None = None,
     ) -> None:
         if not 0 <= pause_seconds <= 3600:
             raise ValueError("Пауза должна быть от 0 до 3600 секунд.")
@@ -105,6 +107,7 @@ class BrowserSession:
         self._sleep = sleep
         self._cancel_requested = cancel_requested
         self._on_interruption = on_interruption
+        self._on_driver_started = on_driver_started
         self._interruption_reported = False
         self.profile_dir = Path(profile_dir) if profile_dir is not None else None
         self.proxy = proxy.copy() if proxy is not None else None
@@ -160,6 +163,11 @@ class BrowserSession:
                 sync_playwright().start() if self._provided_playwright is None
                 else self._provided_playwright
             )
+            if self._owns_playwright and self._on_driver_started is not None:
+                interrupt = driver_interrupt(self._playwright)
+                if interrupt is not None:
+                    self._on_driver_started(interrupt)
+            self._check_cancelled()
             proxy_options = self._browser_proxy_options()
             if name == "Mozilla Firefox":
                 firefox = self._playwright.firefox

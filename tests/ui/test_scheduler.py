@@ -7,7 +7,7 @@ from unittest.mock import patch
 from PySide6.QtCore import QTime
 from PySide6.QtTest import QTest
 
-from web_parser.browser_access import PageSnapshot
+from web_parser.browser_access import BrowserSessionClosed, PageSnapshot
 from web_parser.product_links import ProductLinks
 from web_parser.ui import SITES
 
@@ -166,3 +166,41 @@ class SchedulerTests(UiTestCase):
             finally:
                 release.set()
             self._wait_for_walk(page)
+
+    def test_stalled_walk_is_interrupted_and_the_next_scheduled_walk_runs(self):
+        page = self.window.pages[SITES[0]]
+        self._load_links(page, LINKS)
+        page.schedule_enabled.setChecked(True)
+        due = page.scheduler.next_analysis
+        assert due is not None
+        interrupted = Event()
+
+        class StalledAccess(RecordingAccess):
+            def __init__(self, *_args, on_driver_started, **_kwargs):
+                super().__init__(*_args, **_kwargs)
+                on_driver_started(interrupted.set)
+
+            @staticmethod
+            def fetch(_url, **_kwargs):
+                if interrupted.wait(3):
+                    raise BrowserSessionClosed("Драйвер остановлен")
+                raise AssertionError("Не сработала остановка зависшего обхода")
+
+        with (
+            patch("web_parser.ui.workers.WALK_INACTIVITY_SECONDS", 0.1),
+            patch("web_parser.ui.workers.WALK_WATCHDOG_INTERVAL_MS", 10),
+            patch("web_parser.ui.workers.BrowserPageAccess", StalledAccess),
+        ):
+            page.scheduler.tick(due)
+            self._wait_for_walk(page)
+
+        self.assertTrue(interrupted.is_set())
+        self.assertTrue(page.schedule_enabled.isChecked())
+        self.assertIn("Загрузка выдачи Ozon, товар 1473", page.log.editor.toPlainText())
+        self.assertEqual(page.state_label.text(), "Ошибка")
+        next_due = page.scheduler.next_analysis
+        assert next_due is not None
+        with patch("web_parser.ui.workers.BrowserPageAccess", RecordingAccess):
+            page.scheduler.tick(next_due)
+            self._wait_for_walk(page)
+        self.assertIn("Загружено: 3; ошибок: 0", page.run_status.text())

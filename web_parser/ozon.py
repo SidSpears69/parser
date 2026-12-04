@@ -122,6 +122,10 @@ class OzonLayoutError(OzonError):
     """An accessible search page does not match any known card layout."""
 
 
+class OzonSearchNotReady(OzonError):
+    """The page has neither search results nor an explicit empty result."""
+
+
 @dataclass(frozen=True, slots=True)
 class OzonProduct:
     image_url: str
@@ -227,7 +231,9 @@ def parse_ozon_search(
                 return ()
             if page.evaluate(_VISIBLE_PRODUCT_LINKS_CHECK):
                 raise OzonLayoutError("Ozon показал ссылки на товары, но селекторы не нашли карточки в выдаче.")
-            raise OzonError("Выдача Ozon не загрузилась: карточки или сообщение об отсутствии товаров не появились.")
+            raise OzonSearchNotReady(
+                "Выдача Ozon не загрузилась: карточки или сообщение об отсутствии товаров не появились."
+            )
         try:
             products = parse_ozon_cards(raw_cards)
         except OzonError as error:

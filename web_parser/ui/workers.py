@@ -1,13 +1,15 @@
 """Background workers for browser walks and source JSON downloads."""
 
 from collections import deque
+from collections.abc import Callable
 from contextlib import ExitStack
 from pathlib import Path
-from threading import Event
+from threading import Event, Lock
+from time import monotonic
 from traceback import extract_tb
 from urllib.parse import quote, quote_plus, urlsplit
 
-from PySide6.QtCore import QThread, Signal
+from PySide6.QtCore import QThread, QTimer, Signal, Slot
 
 from web_parser.browser_access import (
     BrowserAccessCancelled, BrowserAccessDenied, BrowserAccessError, BrowserCaptchaDenied,
@@ -18,7 +20,7 @@ from web_parser.browser_discovery import BrowserInstallation
 from web_parser.ftp_export import FTPExportCancelled, FTPExportError, FTPExportResult, export_run
 from web_parser.images import ImageBatch, ImageDownloadCancelled, ImageRequestContextClosed, ImageStore, SavedImage
 from web_parser.network_errors import browser_interruption_reason
-from web_parser.ozon import OzonError, OzonLayoutError, OzonProduct, parse_ozon_search
+from web_parser.ozon import OzonError, OzonLayoutError, OzonProduct, OzonSearchNotReady, parse_ozon_search
 from web_parser.product_links import ProductLinks, ProductLinksError, fetch_product_links
 from web_parser.proxy_pool import MARKETPLACES, ProxyPool, WalkProxyRoutes
 from web_parser.wildberries import (
@@ -27,6 +29,10 @@ from web_parser.wildberries import (
 from web_parser.yandex_market import (
     YandexMarketError, YandexMarketLayoutError, YandexMarketProduct, parse_yandex_search,
 )
+
+
+WALK_INACTIVITY_SECONDS = 10 * 60
+WALK_WATCHDOG_INTERVAL_MS = 5_000
 
 
 class BrowserWalkThread(QThread):
@@ -45,6 +51,7 @@ class BrowserWalkThread(QThread):
     ftp_upload_started = Signal()
     browser_notice = Signal(str)
     browser_launch_notice = Signal(str)
+    walk_timed_out = Signal(str)
 
     def __init__(
         self, site: str, installation: BrowserInstallation, links: tuple[ProductLinks, ...],
@@ -81,6 +88,16 @@ class BrowserWalkThread(QThread):
         self.ftp_error: str | None = None
         self.ftp_skip_reason: str | None = None
         self._stop_event = Event()
+        self._progress_lock = Lock()
+        self._progress_stage = "Запуск обхода"
+        self._progress_deadline = monotonic() + WALK_INACTIVITY_SECONDS
+        self._interrupt_driver: Callable[[], None] | None = None
+        self.timeout_error: str | None = None
+        self._watchdog = QTimer(self)
+        self._watchdog.setInterval(WALK_WATCHDOG_INTERVAL_MS)
+        self._watchdog.timeout.connect(self._stop_stalled_walk)
+        self.started.connect(self._watchdog.start)
+        self.finished.connect(self._watchdog.stop)
 
     @property
     def ftp_configured(self) -> bool:
@@ -93,8 +110,33 @@ class BrowserWalkThread(QThread):
     def stop(self) -> None:
         self._stop_event.set()
 
+    def _mark_progress(self, stage: str | None = None, *, wait_seconds: float = 0) -> None:
+        with self._progress_lock:
+            if stage is not None:
+                self._progress_stage = stage
+            self._progress_deadline = monotonic() + wait_seconds + WALK_INACTIVITY_SECONDS
+
+    def _set_driver_interrupt(self, interrupt: Callable[[], None]) -> None:
+        with self._progress_lock:
+            self._interrupt_driver = interrupt
+
+    @Slot()
+    def _stop_stalled_walk(self) -> None:
+        with self._progress_lock:
+            if self.timeout_error is not None or not self.isRunning() or monotonic() < self._progress_deadline:
+                return
+            message = f"Обход не продвигается. Последний этап — {self._progress_stage}. Запрошена остановка."
+            self.timeout_error = message
+            self.stop()
+            interrupt = self._interrupt_driver
+        self.walk_timed_out.emit(message)
+        if interrupt is not None:
+            interrupt()
+
     def _pause(self, seconds: float) -> None:
+        self._mark_progress(wait_seconds=seconds)
         self._stop_event.wait(seconds)
+        self._mark_progress()
 
     def _failure_message(self, error: Exception, attempted_routes: list[int]) -> str:
         message = str(error) or type(error).__name__
@@ -116,6 +158,7 @@ class BrowserWalkThread(QThread):
         stage = "Обход страниц"
         layout_context: tuple[str, str, str] | None = None
         reported_layouts: set[tuple[str, str]] = set()
+        self._mark_progress("Запуск обхода")
 
         def report_layout_change(layout_message: str) -> None:
             if layout_context is not None:
@@ -159,7 +202,7 @@ class BrowserWalkThread(QThread):
                             sleep=self._pause, cancel_requested=self._stop_event.is_set,
                             profile_dir=profile, proxy=self.proxy_routes.proxies[route],
                             playwright=getattr(first, "playwright", None), strict_access=True,
-                            on_interruption=report_interruption,
+                            on_interruption=report_interruption, on_driver_started=self._set_driver_interrupt,
                         ))
                         browsers[route] = access
                         image_stores[route] = ImageStore(
@@ -230,6 +273,7 @@ class BrowserWalkThread(QThread):
                                 route = candidates[0]
                                 attempted_routes.append(route)
                                 try:
+                                    self._mark_progress(f"Загрузка выдачи {marketplace}, товар {product.product_id}")
                                     page_access = open_browser(route)
                                     if marketplace == "Wildberries":
                                         parsed_products = load_wildberries(route, page_access, url)
@@ -250,10 +294,17 @@ class BrowserWalkThread(QThread):
                                                 continue
                                             break
                                     else:
-                                        status = page_access.fetch(url).status
-                                        parsed_products = parse_ozon_search(
-                                            page_access, on_layout_change=report_layout_change,
-                                        )
+                                        for search_attempt in (1, 2):
+                                            status = page_access.fetch(url).status
+                                            try:
+                                                parsed_products = parse_ozon_search(
+                                                    page_access, on_layout_change=report_layout_change,
+                                                )
+                                            except OzonSearchNotReady:
+                                                if search_attempt == 2:
+                                                    raise
+                                            else:
+                                                break
                                 except (BrowserProxyConnectionFailed, BrowserProxyAuthenticationRequired) as error:
                                     if route == 0:
                                         raise
@@ -299,6 +350,7 @@ class BrowserWalkThread(QThread):
 
                             self.proxy_routes.remember(marketplace, route)
                             preferred_routes[marketplace] = route
+                            self._mark_progress(f"Загрузка фото {marketplace}, товар {product.product_id}")
                             batch = image_stores[route].save_products(
                                 self.site, product.product_id, marketplace, parsed_products, url,
                             )
@@ -341,6 +393,7 @@ class BrowserWalkThread(QThread):
                             )
                 for photo_route, retry_product_id, retry_marketplace, referer, original_batch in pending_image_retries:
                     stage = f"{retry_marketplace}, товар {retry_product_id}, повторная загрузка фото"
+                    self._mark_progress(stage)
                     layout_context = (retry_product_id, retry_marketplace, referer)
                     try:
                         completed_batch = image_stores[photo_route].retry_network_failures(
@@ -354,7 +407,9 @@ class BrowserWalkThread(QThread):
                         raise BrowserAccessError(f"{stage}. {reason}") from error
                     self._record_images(retry_product_id, retry_marketplace, completed_batch)
                 stage = "Закрытие браузеров"
+                self._mark_progress(stage)
             stage = "Выгрузка на FTP"
+            self._mark_progress(stage)
             self._upload_results(total)
         except (BrowserAccessError, OzonError, WildberriesError, YandexMarketError) as error:
             if self.stop_requested:
@@ -406,10 +461,15 @@ class BrowserWalkThread(QThread):
             self.ftp_skip_reason = "Нет собранных товаров."
             return
         self.ftp_upload_started.emit()
+
+        def export_cancel_requested() -> bool:
+            self._mark_progress()
+            return self.stop_requested
+
         try:
             self.ftp_result = export_run(
                 self.site, self.links, results, self.saved_images, settings,
-                cancel_requested=self._stop_event.is_set,
+                cancel_requested=export_cancel_requested,
             )
         except FTPExportCancelled:
             self.cancelled = True

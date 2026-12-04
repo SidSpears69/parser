@@ -11,7 +11,7 @@ from web_parser.browser_access import (
     PageSnapshot, YandexCaptchaDenied)
 from web_parser.browser_discovery import BrowserInstallation
 from web_parser.images import ImageBatch
-from web_parser.ozon import OzonError
+from web_parser.ozon import OzonError, OzonSearchNotReady
 from web_parser.product_links import ProductLinks
 from web_parser.proxy_pool import ProxyPool
 from web_parser.ui.workers import BrowserWalkThread
@@ -499,6 +499,15 @@ class MarketplaceRoutesTests(unittest.TestCase):
                          [self.first_proxy, self.second_proxy, None])
         self.assertIn((second.ozon_url, None), self.visited)
         self.assertIn((first.product_id, "Ozon", None), self.image_routes)
+
+    def test_ozon_search_not_ready_reloads_once_on_the_same_route(self):
+        product = self.links[0]
+        with patch("web_parser.ui.workers.parse_ozon_search", side_effect=(OzonSearchNotReady(), ())):
+            worker = self._walk((product,))
+
+        self.assertEqual((worker.loaded, worker.failed), (3, 0))
+        ozon_routes = [route for url, route in self.visited if url == product.ozon_url]
+        self.assertEqual(ozon_routes, [self.first_proxy, self.first_proxy])
 
     def test_ozon_captcha_during_parsing_switches_route(self):
         with patch("web_parser.ui.workers.parse_ozon_search", side_effect=(
