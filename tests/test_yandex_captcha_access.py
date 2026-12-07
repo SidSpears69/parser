@@ -48,10 +48,10 @@ class YandexCaptchaAccessTests(unittest.TestCase):
         self.page.goto.assert_called_once()
         solver.assert_called_once()
 
-    @patch("web_parser.browser_access.page.solve_yandex_captcha", return_value=True)
     def test_solved_empty_results_are_used_without_reload(self):
         self.page.evaluate.side_effect = [True, False, "empty"]
-        result = self.access.fetch(URL)
+        with patch("web_parser.browser_access.page.solve_yandex_captcha", return_value=True):
+            result = self.access.fetch(URL)
         self.assertEqual((result.status, result.attempts), (200, 1))
         self.page.goto.assert_called_once()
 
@@ -123,28 +123,34 @@ class YandexCaptchaAccessTests(unittest.TestCase):
         self.page.goto.assert_not_called()
         solver.assert_called_once()
 
-    @patch("web_parser.browser_access.page.solve_yandex_captcha", return_value=True)
     def test_late_unconfirmed_solution_hands_reload_to_caller(self):
         self.access._last_yandex_url = URL
         self.page.evaluate.side_effect = [True, False, None]
-        with self.assertRaises(YandexCaptchaDenied) as caught:
+        with (
+            patch("web_parser.browser_access.page.solve_yandex_captcha", return_value=True),
+            self.assertRaises(YandexCaptchaDenied) as caught,
+        ):
             self.access.check_yandex_captcha()
         self.assertTrue(caught.exception.solved)
         self.page.goto.assert_not_called()
 
-    @patch("web_parser.browser_access.page.solve_yandex_captcha", return_value=True)
     def test_results_from_different_search_do_not_count_as_success(self):
         self.page.evaluate.return_value = True
         self.page.url = "https://market.yandex.ru/search?text=other"
-        with self.assertRaises(YandexCaptchaDenied):
+        with (
+            patch("web_parser.browser_access.page.solve_yandex_captcha", return_value=True),
+            self.assertRaises(YandexCaptchaDenied),
+        ):
             self.access.fetch(URL)
         self.assertEqual(self.page.goto.call_count, 3)
 
-    @patch("web_parser.browser_access.page.solve_yandex_captcha", return_value=True)
     def test_results_missing_requested_filter_do_not_count_as_success(self):
         self.page.evaluate.return_value = True
         self.page.url = URL
-        with self.assertRaises(YandexCaptchaDenied):
+        with (
+            patch("web_parser.browser_access.page.solve_yandex_captcha", return_value=True),
+            self.assertRaises(YandexCaptchaDenied),
+        ):
             self.access.fetch(URL + "&sort=price")
         self.assertEqual(self.page.goto.call_count, 3)
 
