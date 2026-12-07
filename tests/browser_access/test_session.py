@@ -3,10 +3,10 @@
 from pathlib import Path
 import socket
 import tempfile
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
 
-from playwright.sync_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
+from playwright.sync_api import Error as PlaywrightError, Page, TimeoutError as PlaywrightTimeoutError
 
 from web_parser.browser_access import BrowserAccessError, BrowserPageAccess
 from web_parser.browser_discovery import BrowserInstallation
@@ -31,6 +31,23 @@ class BrowserSessionTests(BrowserAccessTestCase):
             on_close = self.context.on.call_args.args[1]
             self.context.close.side_effect = lambda: on_close(self.context)
         self.assertEqual(notices, [])
+
+    def test_closed_tab_can_be_reopened_while_the_context_is_alive(self):
+        replacement = Mock(spec=Page)
+        self.page.is_closed.return_value = True
+        self.context.new_page.side_effect = (self.page, replacement)
+        notices = []
+        with self.access(on_interruption=notices.append) as access:
+            on_close = next(call.args[1] for call in self.page.on.call_args_list if call.args[0] == "close")
+            on_close(self.page)
+            self.assertTrue(access.reopen_page())
+            self.assertIs(access.page, replacement)
+
+            self.context.on.call_args.args[1](self.context)
+            self.assertFalse(access.reopen_page())
+
+        self.assertEqual(self.context.new_page.call_count, 2)
+        self.assertEqual(len(notices), 2)
 
     def test_selected_chromium_binary_uses_context_stealth_without_custom_flags(self):
         with self.access() as access:

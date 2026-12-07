@@ -6,9 +6,10 @@ from decimal import Decimal
 from ftplib import error_perm
 import json
 from pathlib import Path
+from socket import socket
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 from web_parser.ftp_export import FTPExportCancelled, FTPExportError, build_document, export_run
 from web_parser.images import SavedImage
@@ -33,11 +34,14 @@ class MemoryFTP:
         self.connection: tuple[str, int, int] | None = None
         self.credentials: tuple[str, str] | None = None
         self.passive: bool | None = None
+        self.timeout = 20
+        self.sock: socket | None = None
         self.fail_image = False
         self.closed = False
 
     def connect(self, host, port, *, timeout):
         self.connection = (host, port, timeout)
+        self.timeout = timeout
 
     def login(self, username, password):
         self.credentials = (username, password)
@@ -347,6 +351,96 @@ class FTPExportTests(unittest.TestCase):
         self.assertEqual(second.files[first_remote], first_image.path.read_bytes())
         self.assertEqual(second.files[second_remote], second_path.read_bytes())
         self.assertEqual(result.uploaded_images, 2)
+
+    def test_photo_timeout_retry_has_longer_wait_and_json_transfer_uses_normal_wait(self):
+        first, second = MemoryFTP(), MemoryFTP()
+        second.files, second.directories = first.files, first.directories
+        control_socket = Mock(spec=socket)
+        second.sock = control_socket
+        transfer_timeouts = []
+        store = second.storbinary
+
+        def record_upload(command, source, *, callback=None):
+            transfer_timeouts.append(second.timeout)
+            store(command, source, callback=callback)
+
+        with (
+            patch.object(first, "storbinary", side_effect=TimeoutError()),
+            patch.object(second, "storbinary", side_effect=record_upload),
+            patch("web_parser.ftp_export.FTP", side_effect=(first, second)),
+            patch("web_parser.ftp_export.sleep"),
+        ):
+            result = export_run(SITE, self.links, self.results, self.images, SETTINGS, image_root=self.root)
+
+        self.assertEqual(second.connection, ("ftp.example.org", 2121, 20))
+        self.assertEqual(transfer_timeouts, [60, 20])
+        self.assertEqual(control_socket.settimeout.call_args_list, [call(60), call(20)])
+        self.assertEqual(result.uploaded_images, 1)
+        self.assertEqual(result.photo_errors, ())
+
+    def test_repeated_photo_timeout_keeps_only_the_failed_product_unchanged(self):
+        old_link, = self.links
+        ready_link = replace(old_link, product_id="1474")
+        previous = build_document(
+            SITE, self.links, self.results, self.images, image_root=self.root, image_directory="images/previous",
+        )
+        old_image, = self.images[(old_link.product_id, "Ozon")]
+        ready_path = self.root / SITE / "images" / "1474" / "ozon" / "1.jpg"
+        ready_path.parent.mkdir(parents=True)
+        ready_path.write_bytes(b"new photo")
+        ready_image = replace(old_image, product_id="1474", path=ready_path, size_bytes=ready_path.stat().st_size)
+        skipped_path = old_image.path.with_name("2.jpg")
+        skipped_path.write_bytes(b"another photo of the failed product")
+        skipped_image = replace(old_image, position=2, path=skipped_path, size_bytes=skipped_path.stat().st_size)
+        images: dict[tuple[str, str], tuple[SavedImage, ...]] = {
+            (old_link.product_id, "Ozon"): (old_image, skipped_image),
+            (ready_link.product_id, "Ozon"): (ready_image,),
+        }
+        results = {**self.results, "Ozon": {**self.results["Ozon"], ready_link.product_id: (self.ozon,)}}
+        first, second, resumed = MemoryFTP(), MemoryFTP(), MemoryFTP()
+        second.files = resumed.files = first.files
+        second.directories = resumed.directories = first.directories
+        published = "/exports/processed_products.json"
+        old_photo_path = "/exports/images/previous/1473/ozon/1.jpg"
+        first.files[published] = json.dumps(previous).encode()
+        first.files[old_photo_path] = b"previous photo"
+        with (
+            patch.object(first, "storbinary", side_effect=TimeoutError()) as first_store,
+            patch.object(second, "storbinary", side_effect=TimeoutError()) as second_store,
+            patch("web_parser.ftp_export.FTP", side_effect=(first, second, resumed)),
+            patch("web_parser.ftp_export.sleep"),
+        ):
+            result = export_run(SITE, (old_link, ready_link), results, images, SETTINGS, image_root=self.root)
+
+        first_store.assert_called_once()
+        second_store.assert_called_once()
+        preserved, fresh = json.loads(resumed.files[published])["products"]
+        self.assertEqual(preserved, previous["products"][0])
+        self.assertEqual(resumed.files[old_photo_path], b"previous photo")
+        self.assertEqual(fresh["id"], ready_link.product_id)
+        fresh_path = f"/exports/{fresh['marketplaces']['ozon']['products'][0]['image_path']}"
+        self.assertEqual(resumed.files[fresh_path], b"new photo")
+        self.assertNotIn(b"another photo of the failed product", resumed.files.values())
+        self.assertEqual((result.products, result.preserved_products, result.uploaded_images), (2, 1, 1))
+        self.assertEqual(len(result.photo_errors), 1)
+        self.assertIn("Ozon, ID 1473, №1", result.photo_errors[0])
+        self.assertIn("превышено время ожидания. Попыток: 2", result.photo_errors[0])
+
+    def test_repeated_photo_timeout_with_no_other_products_keeps_published_json(self):
+        fake = MemoryFTP()
+        published = "/exports/processed_products.json"
+        fake.files[published] = b"previous publication"
+        with (
+            patch.object(fake, "storbinary", side_effect=TimeoutError()) as store,
+            patch("web_parser.ftp_export.FTP", return_value=fake),
+            patch("web_parser.ftp_export.sleep"),
+        ):
+            with self.assertRaisesRegex(FTPExportError, "превышено время ожидания. Попыток: 2"):
+                export_run(SITE, self.links, self.results, self.images, SETTINGS, image_root=self.root)
+
+        self.assertEqual(store.call_count, 2)
+        self.assertEqual(fake.files[published], b"previous publication")
+        self.assertFalse(any(command.startswith("RENAME ") for command in fake.commands))
 
     def test_does_not_retry_ambiguous_json_publication_failure(self):
         class FailedPublish(MemoryFTP):

@@ -59,6 +59,7 @@ class BrowserWalkThread(QThread):
         proxy_routes: WalkProxyRoutes | None = None,
         ftp_settings: dict[str, object] | None = None,
         headless: bool = False,
+        captcha_api_key: str = "",
     ) -> None:
         super().__init__(parent)
         self.site = site
@@ -66,6 +67,7 @@ class BrowserWalkThread(QThread):
         self.links = links
         self.pause_seconds = pause_seconds
         self.headless = headless
+        self._captcha_api_key = captcha_api_key
         if proxy_routes is None:
             slots = []
             if proxy is not None:
@@ -174,6 +176,7 @@ class BrowserWalkThread(QThread):
                 image_stores: dict[int, ImageStore] = {}
                 pending_image_retries: list[tuple[int, str, str, str, ImageBatch]] = []
                 wildberries_clients: dict[int, WildberriesClient] = {}
+                browser_interruptions: dict[int, str] = {}
                 preferred_routes = {
                     marketplace: candidates[0]
                     for marketplace, candidates in self.proxy_routes.candidates.items()
@@ -193,16 +196,14 @@ class BrowserWalkThread(QThread):
 
                         def report_interruption(event_detail: str) -> None:
                             notice_text = self._failure_message(BrowserSessionClosed(event_detail), [route])
-                            if layout_context is not None:
-                                item_id, item_marketplace, _ = layout_context
-                                notice_text = f"{item_marketplace}, товар {item_id}. {notice_text}"
-                            self.browser_notice.emit(notice_text)
+                            browser_interruptions[route] = notice_text
 
                         access = resources.enter_context(BrowserPageAccess(
                             self.installation, self.pause_seconds, headless=self.headless,
                             sleep=self._pause, cancel_requested=self._stop_event.is_set,
                             profile_dir=profile, proxy=self.proxy_routes.proxies[route],
                             playwright=getattr(first, "playwright", None), strict_access=True,
+                            captcha_api_key=self._captcha_api_key,
                             on_interruption=report_interruption, on_driver_started=self._set_driver_interrupt,
                         ))
                         browsers[route] = access
@@ -241,8 +242,14 @@ class BrowserWalkThread(QThread):
                                 cause = request_error.__cause__
                                 if isinstance(cause, Exception) and browser_interruption_reason(cause) is not None:
                                     raise BrowserSessionClosed(fallback_message) from request_error
-                                if route and isinstance(browser_error, BrowserFetchFailed):
-                                    raise BrowserProxyConnectionFailed(fallback_message) from request_error
+                                if route:
+                                    if isinstance(browser_error, BrowserFetchFailed):
+                                        raise BrowserProxyConnectionFailed(fallback_message) from request_error
+                                    proxy_failure = access.http_proxy_failure()
+                                    if proxy_failure is not None:
+                                        raise BrowserProxyConnectionFailed(
+                                            f"{fallback_message} {proxy_failure}"
+                                        ) from request_error
                             raise BrowserAccessError(fallback_message) from request_error
                     return client.parse_document(document)
 
@@ -270,6 +277,7 @@ class BrowserWalkThread(QThread):
                         attempted_routes: list[int] = []
                         try:
                             route_error: BrowserAccessError | None = None
+                            reopened_page = False
                             while candidates:
                                 route = candidates[0]
                                 attempted_routes.append(route)
@@ -306,6 +314,17 @@ class BrowserWalkThread(QThread):
                                                     raise
                                             else:
                                                 break
+                                except BrowserSessionClosed:
+                                    session = browsers.get(route)
+                                    if (
+                                        reopened_page or session is None or self.stop_requested
+                                        or not session.reopen_page()
+                                    ):
+                                        raise
+                                    reopened_page = True
+                                    browser_interruptions.pop(route, None)
+                                    attempted_routes.pop()
+                                    continue
                                 except (BrowserProxyConnectionFailed, BrowserProxyAuthenticationRequired) as error:
                                     if route == 0:
                                         raise
@@ -364,6 +383,11 @@ class BrowserWalkThread(QThread):
                             self.cancelled = True
                             return
                         except (BrowserSessionClosed, ImageRequestContextClosed) as error:
+                            interruption_notice = browser_interruptions.pop(attempted_routes[-1], None)
+                            if interruption_notice and not self.stop_requested:
+                                self.browser_notice.emit(
+                                    f"{marketplace}, товар {product.product_id}. {interruption_notice}"
+                                )
                             reason = self._failure_message(error, attempted_routes)
                             raise BrowserAccessError(f"{marketplace}, товар {product.product_id}. {reason}") from error
                         except YandexCaptchaDenied as error:

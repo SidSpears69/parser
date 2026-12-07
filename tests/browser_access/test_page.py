@@ -23,7 +23,7 @@ class BrowserPageTests(BrowserAccessTestCase):
         self.assertEqual(self.page.wait_for_function.call_args.kwargs["arg"],
                          {"searchPage": True, "detectCaptcha": False})
         self.assertEqual(self.page.wait_for_function.call_args.kwargs["timeout"], 20_000)
-        self.page.goto.assert_called_once()
+        self.page.goto.assert_called_once_with(OZON_URL, wait_until="domcontentloaded", timeout=30_000)
 
     def test_ozon_403_without_results_is_denied(self):
         self.page.goto.return_value = Mock(ok=False, status=403)

@@ -226,7 +226,14 @@ def parse_yandex_search(
             page.wait_for_function(_READY_CHECK, arg=_CARD_SELECTORS, timeout=8_000)
         except PlaywrightTimeoutError:
             pass
-        access.check_yandex_captcha()
+        if access.check_yandex_captcha() is True:
+            # The first wait may have ended on the challenge page.  A solved
+            # challenge can return to the search while its cards are still
+            # rendering, so wait again on the current document without goto.
+            try:
+                page.wait_for_function(_READY_CHECK, arg=_CARD_SELECTORS, timeout=8_000)
+            except PlaywrightTimeoutError:
+                pass
         raw_cards = page.evaluate(_EXTRACT_CARDS, {"selectors": _CARD_SELECTORS, "limit": _RESULT_LIMIT})
         if not raw_cards:
             if page.evaluate(_EMPTY_CHECK):

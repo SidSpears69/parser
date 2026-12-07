@@ -28,8 +28,9 @@ _PROXY_CONNECTION_ERROR = re.compile(
 _SOCKS_CONNECTION_ERROR = re.compile(
     rf"^{_NAVIGATION_ERROR_PREFIX}net::ERR_SOCKS_CONNECTION_FAILED(?:\s|$)"
 )
-_CONNECTION_RESET_ERROR = re.compile(
-    rf"^{_NAVIGATION_ERROR_PREFIX}(?:net::ERR_CONNECTION_RESET|NS_ERROR_NET_RESET)(?:\s|$)"
+_HTTP_PROXY_PROBE_ERROR = re.compile(
+    rf"^{_NAVIGATION_ERROR_PREFIX}(?:net::ERR_CONNECTION_RESET|NS_ERROR_NET_RESET"
+    r"|net::ERR_TUNNEL_CONNECTION_FAILED)(?:\s|$)"
 )
 _NAVIGATION_ABORT_ERROR = re.compile(
     rf"^{_NAVIGATION_ERROR_PREFIX}(?:NS_ERROR_ABORT|net::ERR_ABORTED)(?:\s|$)"
@@ -141,7 +142,7 @@ class BrowserNavigation(BrowserSession):
 
     def _clear_ozon_service_worker(self, page: Page, origin: str) -> bool:
         """Remove a stale Ozon worker after it returned an HTTP 407 itself."""
-        if self.installation.name != "Google Chrome":
+        if self.installation.name not in ("Google Chrome", "Microsoft Edge"):
             return False
         try:
             session = page.context.new_cdp_session(page)
@@ -189,20 +190,28 @@ class BrowserNavigation(BrowserSession):
         if path in ("/login", "/signin", "/sign-in", "/auth/login"):
             raise BrowserLoginRequired(status, "страница перенаправила на вход в аккаунт.")
 
-    def _check_http_proxy_after_reset(self, state: NavigationState) -> None:
+    def _check_http_proxy_after_navigation_failure(self, state: NavigationState) -> None:
+        """Confirm a transport failure against a separate destination."""
         error = state.error
         if (
-            state.document_statuses or error is None or not self._strict_access or self.proxy is None
-            or not _CONNECTION_RESET_ERROR.match(str(error))
+            error is None or any(not 200 <= code < 400 for code in state.document_statuses)
+            or not _HTTP_PROXY_PROBE_ERROR.match(str(error))
         ):
             return
+        failure = self.http_proxy_failure()
+        if failure is not None:
+            raise BrowserProxyConnectionFailed(failure) from error
+
+    def http_proxy_failure(self) -> str | None:
+        """Report a gateway failure confirmed without contacting the marketplace."""
+        if not self._strict_access or self.proxy is None:
+            return None
         self._check_cancelled()
         status = http_proxy_gateway_status(self.proxy)
         self._check_cancelled()
         if status in (502, 503, 504):
-            raise BrowserProxyConnectionFailed(
-                f"Прокси не открыл контрольный HTTPS-туннель (HTTP {status})."
-            ) from error
+            return f"Прокси не открыл контрольный HTTPS-туннель (HTTP {status})."
+        return None
 
     def _check_socks5_after_failed_navigation(self, page: Page, state: NavigationState) -> bool:
         """Check the same route independently of the marketplace."""

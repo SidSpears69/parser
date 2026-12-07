@@ -36,6 +36,7 @@ class MarketplaceRoutesTests(unittest.TestCase):
         self.visited = []
         self.attempt_budgets = []
         self.profiles = []
+        self.captcha_keys = []
         self.image_routes = []
         self.wildberries_requests = []
         self.failures = {}
@@ -45,6 +46,7 @@ class MarketplaceRoutesTests(unittest.TestCase):
         class FakeAccess:
             def __init__(self, *_args, profile_dir, proxy, playwright=None, **_options):
                 self.route = proxy["server"] if proxy else None
+                test.captcha_keys.append((self.route, _options.get("captcha_api_key")))
                 self.effective_proxy = test.local_relay if self.route == test.second_proxy else proxy
                 self.playwright = playwright if playwright is not None else object()
                 self.page = SimpleNamespace(request=self.route)
@@ -67,6 +69,14 @@ class MarketplaceRoutesTests(unittest.TestCase):
             def fetch_wildberries_json(self, url):
                 self.fetch(url)
                 return {"products": []}
+
+            @staticmethod
+            def reopen_page():
+                return False
+
+            @staticmethod
+            def http_proxy_failure():
+                return None
 
         class FakeWildberriesClient:
             def __init__(self, *, proxy, **_options):
@@ -104,9 +114,9 @@ class MarketplaceRoutesTests(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
-    def _walk(self, links=None, *, ftp_settings=None):
+    def _walk(self, links=None, *, ftp_settings=None, browser: str = "Google Chrome"):
         worker = BrowserWalkThread(
-            "sail-master.ru", BrowserInstallation("Google Chrome", Path(__file__)),
+            "sail-master.ru", BrowserInstallation(browser, Path(__file__)),
             self.links if links is None else links, 0, headless=True,
             proxy_routes=self.pool.routes_for_walk(self.slots),
             ftp_settings=ftp_settings,
@@ -114,11 +124,11 @@ class MarketplaceRoutesTests(unittest.TestCase):
         worker.run()
         return worker
 
-    def test_proxy_connection_failure_keeps_working_route_for_one_marketplace(self):
+    def test_edge_proxy_connection_failure_keeps_working_route_for_one_marketplace(self):
         for product in self.links:
             self.failures[product.ozon_url, self.first_proxy] = BrowserProxyConnectionFailed("Прокси недоступен")
 
-        worker = self._walk()
+        worker = self._walk(browser="Microsoft Edge")
 
         self.assertEqual((worker.loaded, worker.failed), (6, 0))
         successful_visits = [
@@ -141,10 +151,26 @@ class MarketplaceRoutesTests(unittest.TestCase):
         self.assertIs(first[2], second[2])
 
         self.visited.clear()
-        restarted = self._walk()
+        restarted = self._walk(browser="Microsoft Edge")
 
         self.assertEqual((restarted.loaded, restarted.failed), (6, 0))
         self.assertEqual(self.visited, successful_visits)
+
+    def test_captcha_key_is_passed_to_each_browser_route(self):
+        product = self.links[0]
+        self.failures[product.ozon_url, self.first_proxy] = BrowserProxyConnectionFailed("Прокси недоступен")
+        worker = BrowserWalkThread(
+            "sail-master.ru", BrowserInstallation("Google Chrome", Path(__file__)),
+            (product,), 0, headless=True,
+            proxy_routes=self.pool.routes_for_walk(self.slots),
+            captcha_api_key="configured-captcha-key",
+        )
+        worker.run()
+        self.assertEqual((worker.loaded, worker.failed), (3, 0))
+        self.assertEqual(self.captcha_keys, [
+            (self.first_proxy, "configured-captcha-key"),
+            (self.second_proxy, "configured-captcha-key"),
+        ])
 
     def test_wildberries_http_and_images_use_selected_browser_relay(self):
         product = self.links[0]
@@ -174,6 +200,32 @@ class MarketplaceRoutesTests(unittest.TestCase):
             (first.wildberries_url, self.first_proxy), (first.wildberries_url, self.second_proxy),
             (second.wildberries_url, self.second_proxy),
         ])
+
+    def test_wildberries_missing_json_changes_route_only_after_confirmed_proxy_failure(self):
+        product = self.links[0]
+        self.failures[product.wildberries_url, self.first_proxy] = BrowserAccessError("JSON не появился")
+        for proxy_failure, expected_routes, loaded in (
+            ("Прокси не открыл туннель (HTTP 502).", [self.first_proxy, self.second_proxy], 3),
+            (None, [self.first_proxy], 2),
+        ):
+            self.visited.clear()
+            self.pool = ProxyPool()
+            with (
+                self.subTest(proxy_failure=proxy_failure),
+                patch(
+                    "web_parser.ui.workers.BrowserPageAccess.http_proxy_failure", return_value=proxy_failure,
+                ) as probe,
+                patch(
+                    "web_parser.ui.workers.WildberriesClient.fetch",
+                    side_effect=WildberriesRequestError("Поиск Wildberries", "ошибка сетевого запроса Playwright"),
+                ),
+            ):
+                worker = self._walk((product,))
+
+                probe.assert_called_once_with()
+                self.assertEqual(worker.loaded, loaded)
+                actual_routes = [route for url, route in self.visited if url == product.wildberries_url]
+                self.assertEqual(actual_routes, expected_routes)
 
     def test_wildberries_http_denial_after_navigation_failure_stays_on_route(self):
         product = self.links[0]
@@ -272,6 +324,32 @@ class MarketplaceRoutesTests(unittest.TestCase):
                          [self.first_proxy, self.second_proxy])
         self.assertEqual(len(failures), 1)
         self.assertEqual(failures[0][-1], "Маршрут: прокси №1 (HTTP) → прокси №2 (SOCKS5). ERR_EMPTY_RESPONSE")
+
+    def test_closed_tab_retries_the_current_page_once_on_the_same_route(self):
+        product = self.links[0]
+        for recovered in (False, True):
+            self.visited.clear()
+            failing_visit = (product.ozon_url, self.first_proxy)
+            self.failures[failing_visit] = BrowserSessionClosed("Закрыта вкладка")
+
+            def reopen_tab() -> bool:
+                if recovered:
+                    del self.failures[failing_visit]
+                return True
+
+            with (
+                self.subTest(recovered=recovered),
+                patch("web_parser.ui.workers.BrowserPageAccess.reopen_page", side_effect=reopen_tab) as reopen,
+            ):
+                worker = self._walk((product,))
+                reopen.assert_called_once_with()
+                self.assertEqual(self.visited[:2], [failing_visit, failing_visit])
+                if recovered:
+                    self.assertIsNone(worker.error)
+                    self.assertEqual(worker.loaded, 3)
+                else:
+                    self.assertIn("Закрыта вкладка", worker.error or "")
+                    self.assertEqual(worker.loaded, 0)
 
     def test_closed_browser_stops_walk_without_attempting_ftp(self):
         first_url = self.links[0].ozon_url
@@ -501,10 +579,10 @@ class MarketplaceRoutesTests(unittest.TestCase):
         self.assertIn((second.ozon_url, None), self.visited)
         self.assertIn((first.product_id, "Ozon", None), self.image_routes)
 
-    def test_ozon_search_not_ready_reloads_once_on_the_same_route(self):
+    def test_edge_reloads_ozon_search_once_on_the_same_route_when_not_ready(self):
         product = self.links[0]
         with patch("web_parser.ui.workers.parse_ozon_search", side_effect=(OzonSearchNotReady(), ())):
-            worker = self._walk((product,))
+            worker = self._walk((product,), browser="Microsoft Edge")
 
         self.assertEqual((worker.loaded, worker.failed), (3, 0))
         ozon_routes = [route for url, route in self.visited if url == product.ozon_url]

@@ -30,6 +30,8 @@ _MARKETPLACES = (
 _Product = OzonProduct | WildberriesProduct | YandexMarketProduct
 _JSON_NAME = "processed_products.json"
 _MAX_PREVIOUS_JSON_BYTES = 64 * 1024 * 1024
+_FTP_TIMEOUT_SECONDS = 20
+_PHOTO_TIMEOUT_RETRY_SECONDS = 60
 
 
 class FTPExportError(RuntimeError):
@@ -85,6 +87,7 @@ class FTPExportResult:
     products: int
     preserved_products: int = 0
     omitted_products: int = 0
+    photo_errors: tuple[str, ...] = ()
 
 
 def _path_parts(path: str) -> tuple[bool, tuple[str, ...]]:
@@ -185,6 +188,13 @@ def _enter_directory(ftp: FTP, home: str, absolute: bool, parts: tuple[str, ...]
             ftp.cwd(part)
 
 
+def _set_transfer_timeout(ftp: FTP, seconds: int) -> None:
+    # The data socket uses ftp.timeout. The final confirmation uses the control socket.
+    ftp.timeout = seconds
+    if ftp.sock is not None:
+        ftp.sock.settimeout(seconds)
+
+
 def _read_previous_products(
     ftp: FTP, site: str, check_cancelled: Callable[[], None],
 ) -> dict[str, dict[str, Any]]:
@@ -281,32 +291,42 @@ def export_run(
     absolute, base = _path_parts(remote_path)
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S") + "-" + uuid4().hex[:8]
     image_directory = f"images/{run_id}"
-    updated_links = tuple(link for link in links if link.product_id not in preserve_product_ids)
-    if preserve_product_ids and not updated_links:
+    preserved_ids = set(preserve_product_ids)
+    if preserved_ids and all(link.product_id in preserved_ids for link in links):
         raise FTPExportError("Нет товаров, собранных полностью для частичной выгрузки.")
-    updated_images = {key: batch for key, batch in saved_images.items() if key[0] not in preserve_product_ids}
-    photos = tuple(image for batch in updated_images.values() for image in batch)
-    uploaded = 0
+    photos = tuple(
+        image for (product_id, _marketplace), batch in saved_images.items()
+        if product_id not in preserved_ids for image in batch
+    )
+    photo_errors: list[str] = []
+    next_photo = 0
+    photo_attempts = 0
+    retry_photo_timeout = False
+    attempt = 1
 
     def check_cancelled(_block: bytes | None = None) -> None:
         if cancel_requested():
             raise FTPExportCancelled("Выгрузка на FTP остановлена пользователем.")
 
-    for attempt in (1, 2):
-        ftp = FTP(timeout=20)
+    while True:
+        ftp = FTP(timeout=_FTP_TIMEOUT_SECONDS)
         stage = "подключение"
         publishing = False
-        retry = False
+        transferring_photo: SavedImage | None = None
         try:
             check_cancelled()
-            ftp.connect(host.strip(), port, timeout=20)
+            ftp.connect(host.strip(), port, timeout=_FTP_TIMEOUT_SECONDS)
             stage = "вход на сервер"
             ftp.login(username, password)
             ftp.set_pasv(True)
             home = ftp.pwd()
             # STOR returns only after the server confirms the transfer.
-            for image in photos[uploaded:]:
+            while next_photo < len(photos):
                 check_cancelled()
+                image = photos[next_photo]
+                if image.product_id in preserved_ids:
+                    next_photo += 1
+                    continue
                 relative = _image_relative_path(site, image, image_root)
                 parts = tuple(_remote_image_path(relative, image_directory).split("/"))
                 stage = f"подготовка каталога фото ({image.marketplace}, ID {image.product_id})"
@@ -317,9 +337,21 @@ def export_run(
                 except OSError as error:
                     raise FTPExportError("Сохранённое фото недоступно для чтения.") from error
                 with source:
+                    transferring_photo = image
+                    photo_attempts += 1
+                    if retry_photo_timeout:
+                        _set_transfer_timeout(ftp, _PHOTO_TIMEOUT_RETRY_SECONDS)
                     ftp.storbinary(f"STOR {parts[-1]}", source, callback=check_cancelled)
-                uploaded += 1
+                transferring_photo = None
+                next_photo += 1
+                photo_attempts = 0
+                attempt = 1
+                if retry_photo_timeout:
+                    retry_photo_timeout = False
+                    _set_transfer_timeout(ftp, _FTP_TIMEOUT_SECONDS)
             check_cancelled()
+            updated_links = tuple(link for link in links if link.product_id not in preserved_ids)
+            updated_images = {key: batch for key, batch in saved_images.items() if key[0] not in preserved_ids}
             document = build_document(
                 site, updated_links, results, updated_images,
                 image_root=image_root, image_directory=image_directory,
@@ -327,11 +359,11 @@ def export_run(
             stage = "подготовка каталога JSON"
             _enter_directory(ftp, home, absolute, base)
             preserved = omitted = 0
-            if preserve_product_ids:
+            if preserved_ids:
                 stage = "чтение предыдущего JSON"
                 previous = _read_previous_products(ftp, site, check_cancelled)
                 rows = {row["id"]: row for row in document["products"]}
-                rows.update({product_id: previous[product_id] for product_id in preserve_product_ids & previous.keys()})
+                rows.update({product_id: previous[product_id] for product_id in preserved_ids & previous.keys()})
                 document["products"] = [rows[link.product_id] for link in links if link.product_id in rows]
                 preserved = len(document["products"]) - len(updated_links)
                 omitted = len(links) - len(document["products"])
@@ -348,14 +380,34 @@ def export_run(
             _publish_json(ftp, run_id)
             prefix = f"{home.rstrip('/')}/" if not base else "/" if absolute else ""
             remote_json = prefix + "/".join((*base, _JSON_NAME))
-            return FTPExportResult(remote_json, uploaded, len(document["products"]), preserved, omitted)
+            uploaded = sum(len(batch) for batch in updated_images.values())
+            return FTPExportResult(
+                remote_json, uploaded, len(document["products"]), preserved, omitted, tuple(photo_errors),
+            )
         except FTPExportError:
             raise
         except error_perm as error:
-            raise _transfer_error(stage, error, attempt) from error
+            attempts = photo_attempts if transferring_photo is not None else attempt
+            raise _transfer_error(stage, error, attempts) from error
         except all_errors as error:
-            if attempt == 1 and not publishing:
-                retry = True
+            if transferring_photo is not None:
+                # The final STOR reply may still be pending. Reconnect before sending another command.
+                if photo_attempts == 2:
+                    failure = _transfer_error(stage, error, photo_attempts)
+                    if not isinstance(error, TimeoutError):
+                        raise failure from error
+                    preserved_ids.add(transferring_photo.product_id)
+                    if all(link.product_id in preserved_ids for link in links):
+                        raise failure from error
+                    photo_errors.append(str(failure))
+                    next_photo += 1
+                    photo_attempts = 0
+                    retry_photo_timeout = False
+                    attempt = 1
+                else:
+                    retry_photo_timeout = isinstance(error, TimeoutError)
+            elif attempt == 1 and not publishing:
+                attempt = 2
             else:
                 raise _transfer_error(stage, error, attempt) from error
         finally:
@@ -363,7 +415,5 @@ def export_run(
                 ftp.close()
             except OSError:
                 pass
-        if retry:
-            check_cancelled()
-            sleep(1)
-    raise AssertionError("Выгрузка FTP завершилась без результата или ошибки.")
+        check_cancelled()
+        sleep(1)

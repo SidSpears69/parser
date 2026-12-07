@@ -4,6 +4,8 @@ from decimal import Decimal
 import unittest
 from unittest.mock import Mock
 
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+
 from web_parser.browser_access import YandexCaptchaDenied
 from web_parser.yandex_market import (
     YandexMarketError, parse_yandex_cards, parse_yandex_search,
@@ -78,6 +80,30 @@ class YandexMarketTests(unittest.TestCase):
             parse_yandex_search(access)
         access.page.wait_for_function.assert_called_once()
         access.page.evaluate.assert_not_called()
+
+    def test_solved_late_captcha_waits_again_and_reads_current_page(self):
+        page = Mock()
+        page.wait_for_function.side_effect = [PlaywrightTimeoutError("waiting"), None]
+        page.evaluate.return_value = [_card(0)]
+        access = Mock(page=page)
+        access.check_yandex_captcha.return_value = True
+
+        products = parse_yandex_search(access)
+
+        self.assertEqual(products[0].name, "Шнур 0")
+        self.assertEqual(page.wait_for_function.call_count, 2)
+        page.goto.assert_not_called()
+
+    def test_solved_late_captcha_accepts_empty_search(self):
+        page = Mock()
+        page.wait_for_function.side_effect = [PlaywrightTimeoutError("waiting"), None]
+        page.evaluate.side_effect = [[], True]
+        access = Mock(page=page)
+        access.check_yandex_captcha.return_value = True
+
+        self.assertEqual(parse_yandex_search(access), ())
+        self.assertEqual(page.wait_for_function.call_count, 2)
+        page.goto.assert_not_called()
 
 
 if __name__ == "__main__":

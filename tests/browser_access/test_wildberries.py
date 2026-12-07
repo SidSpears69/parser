@@ -61,6 +61,25 @@ class WildberriesBrowserTests(BrowserAccessTestCase):
         self.assertEqual(document, {"products": [{"id": 42}]})
         self.page.remove_listener.assert_called_once_with("response", listener[0])
 
+    def test_wildberries_retries_when_page_changes_during_dom_read(self):
+        api_response = Mock(
+            status=200, url="https://search.wb.ru/exactmatch/ru/common/v18/search?query=rope",
+        )
+        api_response.body.return_value = b'{"products":[{"id":42}]}'
+        self.page.evaluate.side_effect = PlaywrightError("Execution context was destroyed during navigation")
+
+        def navigate(*_args, **_kwargs):
+            if self.page.goto.call_count == 2:
+                capture_product_response = self.page.on.call_args.args[1]
+                capture_product_response(api_response)
+            return self.response
+
+        self.page.goto.side_effect = navigate
+        with self.access(strict_access=True) as access:
+            document = access.fetch_wildberries_json(WILDBERRIES_URL)
+        self.assertEqual(document, {"products": [{"id": 42}]})
+        self.assertEqual(self.page.goto.call_count, 2)
+
     def test_wildberries_brand_capture_matches_brand_and_filters(self):
         endpoint = "https://www.wildberries.ru/__internal/u-catalog/brands/v4/catalog?"
         wrong_brand = Mock(
@@ -296,13 +315,15 @@ class WildberriesBrowserTests(BrowserAccessTestCase):
                 self.assertIs(type(caught.exception), expected)
                 self.assertIn(f"HTTP {status}", str(caught.exception))
 
-    def test_wildberries_reset_classifies_confirmed_http_proxy_gateway_failure(self):
+    def test_wildberries_classifies_confirmed_http_proxy_gateway_failure(self):
         proxy = {"server": "http://proxy.example:8080"}
-        for status in (502, 200, 407, None):
+        cases = [("ERR_CONNECTION_RESET", status) for status in (502, 200, 407, None)]
+        cases.append(("ERR_TUNNEL_CONNECTION_FAILED", 502))
+        for code, status in cases:
             self.page.goto.reset_mock()
-            self.page.goto.side_effect = PlaywrightError(f": net::ERR_CONNECTION_RESET at {WILDBERRIES_URL}")
+            self.page.goto.side_effect = PlaywrightError(f": net::{code} at {WILDBERRIES_URL}")
             with (
-                self.subTest(status=status),
+                self.subTest(code=code, status=status),
                 patch("web_parser.browser_access.navigation.http_proxy_gateway_status", return_value=status) as probe,
                 self.access(proxy=proxy, strict_access=True) as access,
             ):

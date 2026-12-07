@@ -34,6 +34,7 @@ class LoadedConfig:
     sites: dict[str, dict]
     proxy_pool: tuple[dict[str, str], ...]
     email: dict[str, str | int | bool]
+    captcha_api_key: str = ""
 
     @property
     def proxy(self) -> dict[str, str | bool]:
@@ -351,6 +352,7 @@ def save(
     path: str | Path, sites: dict[str, dict],
     proxy: dict[str, str | bool] | list[dict[str, str]] | tuple[dict[str, str], ...] | None = None,
     email: dict[str, str | int | bool] | None = None,
+    captcha_api_key: str | None = None,
 ) -> None:
     """Atomically export all tabs and the shared proxy pool."""
     checked = _validate_sites(sites)
@@ -363,6 +365,10 @@ def save(
     else:
         checked_pool = validate_proxy_pool(proxy if proxy is not None else default_proxy_pool())
     checked_email = validate_email(email) if email is not None else None
+    checked_captcha_api_key = (
+        _string(captcha_api_key, "Капча, API-ключ").strip()
+        if captcha_api_key is not None else None
+    )
     for settings in checked.values():
         settings["token"] = _encrypt(settings["token"])
         settings["ftp"]["password"] = _encrypt(settings["ftp"]["password"])
@@ -377,6 +383,8 @@ def save(
             document["email"] = {
                 **checked_email, "password": _encrypt(str(checked_email["password"])),
             }
+        if checked_captcha_api_key is not None:
+            document["captcha_api_key"] = _encrypt(checked_captcha_api_key)
         serialized = json.dumps(document, ensure_ascii=False, indent=2) + "\n"
         destination = Path(path)
         temporary: Path | None = None
@@ -404,7 +412,8 @@ def load_document(path: str | Path) -> LoadedConfig:
     except (OSError, UnicodeError, json.JSONDecodeError) as error:
         raise ConfigError(f"Не удалось прочитать файл конфигурации: {error}") from error
     document = _require_fields(
-        document, {"version", "sites"}, "Конфигурация", optional=("proxy", "proxies", "email"),
+        document, {"version", "sites"}, "Конфигурация",
+        optional=("proxy", "proxies", "email", "captcha_api_key"),
     )
     version = document["version"]
     if type(version) is not int or version not in (1, VERSION):
@@ -471,7 +480,11 @@ def load_document(path: str | Path) -> LoadedConfig:
             **encrypted_email,
             "password": _decrypt(encrypted_email["password"], "Почта, пароль"),
         })
-    return LoadedConfig(_validate_sites(plain_sites), validate_proxy_pool(pool), email)
+    captcha_api_key = (
+        _decrypt(document["captcha_api_key"], "Капча, API-ключ")
+        if "captcha_api_key" in document else ""
+    )
+    return LoadedConfig(_validate_sites(plain_sites), validate_proxy_pool(pool), email, captcha_api_key)
 
 
 def load(path: str | Path) -> dict[str, dict]:

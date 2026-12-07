@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+from typing import cast
 import unittest
 from unittest import mock
 
@@ -107,6 +108,33 @@ class ConfigTests(unittest.TestCase):
         loaded = config.load_document(self.path)
         self.assertEqual(loaded.proxy, config.default_proxy())
         self.assertIsNone(config.playwright_proxy(loaded.proxy))
+        self.assertEqual(loaded.captcha_api_key, "")
+
+    @unittest.skipUnless(os.name == "nt", "Windows DPAPI required")
+    def test_captcha_key_round_trip_uses_encrypted_storage(self):
+        key = "captcha-api-secret-ключ"
+        config.save(self.path, sample_sites(), captcha_api_key=key)
+        saved = self.path.read_text(encoding="utf-8")
+        self.assertNotIn(key, saved)
+        self.assertEqual(config.load_document(self.path).captcha_api_key, key)
+        self.assertEqual(set(json.loads(saved)["captcha_api_key"]), {"dpapi"})
+
+    @unittest.skipUnless(os.name == "nt", "Windows DPAPI required")
+    def test_plaintext_or_corrupt_captcha_key_rejects_complete_import(self):
+        config.save(self.path, sample_sites(), captcha_api_key="secret")
+        saved = json.loads(self.path.read_text(encoding="utf-8"))
+        for invalid in ("plaintext", {"dpapi": "not base64!"}):
+            with self.subTest(invalid=invalid):
+                saved["captcha_api_key"] = invalid
+                self.path.write_text(json.dumps(saved), encoding="utf-8")
+                with self.assertRaises(config.ConfigError):
+                    config.load_document(self.path)
+
+    def test_invalid_captcha_key_leaves_existing_file_unchanged(self):
+        self.path.write_text("existing configuration", encoding="utf-8")
+        with self.assertRaisesRegex(config.ConfigError, "API-ключ"):
+            config.save(self.path, sample_sites(), captcha_api_key=cast(str, 123))
+        self.assertEqual(self.path.read_text(encoding="utf-8"), "existing configuration")
 
     def test_invalid_enabled_proxy_does_not_change_file(self):
         self.path.write_text("existing configuration", encoding="utf-8")

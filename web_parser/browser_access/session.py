@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -15,10 +16,11 @@ from playwright.sync_api import TimeoutError as PlaywrightTimeoutError, sync_pla
 from playwright_stealth import Stealth
 
 from web_parser.browser_access.driver import driver_interrupt
-from web_parser.browser_access.models import BrowserAccessCancelled, BrowserAccessError
+from web_parser.browser_access.models import BrowserAccessCancelled, BrowserAccessError, BrowserSessionClosed
 from web_parser.browser_access.profiles import archive_yandex_saved_tabs, retry_yandex_profile
 from web_parser.browser_discovery import BrowserInstallation
 from web_parser.config import BROWSERS
+from web_parser.network_errors import browser_interruption_reason
 from web_parser.socks5_relay import Socks5AuthRelay
 
 
@@ -95,6 +97,7 @@ class BrowserSession:
         strict_access: bool = False,
         on_interruption: Callable[[str], None] | None = None,
         on_driver_started: Callable[[Callable[[], None]], None] | None = None,
+        captcha_api_key: str | None = None,
     ) -> None:
         if not 0 <= pause_seconds <= 3600:
             raise ValueError("Пауза должна быть от 0 до 3600 секунд.")
@@ -106,9 +109,12 @@ class BrowserSession:
         self.headless = headless
         self._sleep = sleep
         self._cancel_requested = cancel_requested
+        self._captcha_api_key = captcha_api_key
         self._on_interruption = on_interruption
         self._on_driver_started = on_driver_started
         self._interruption_reported = False
+        self._tab_interrupted = False
+        self._context_closed = False
         self.profile_dir = Path(profile_dir) if profile_dir is not None else None
         self.proxy = proxy.copy() if proxy is not None else None
         self._strict_access = strict_access
@@ -212,40 +218,56 @@ class BrowserSession:
                             **proxy_options, **chromium_proxy_options,
                         )
 
+                    def launch_clean() -> Browser:
+                        self._check_cancelled()
+                        return chromium.launch(
+                            executable_path=str(binary), headless=self.headless,
+                            chromium_sandbox=True, timeout=_BROWSER_LAUNCH_TIMEOUT_MS,
+                            **proxy_options, **chromium_proxy_options,
+                        )
+
                     try:
                         self._context = launch_persistent(str(self.profile_dir))
                     except PlaywrightError as error:
-                        if name != "Яндекс Браузер" or not retry_yandex_profile(error):
-                            raise
-                        self._temporary_profile = TemporaryDirectory(
-                            prefix="web-parser-yandex-profile-", ignore_cleanup_errors=True,
-                        )
-                        try:
-                            self._context = launch_persistent(self._temporary_profile.name)
-                        except PlaywrightError as retry_error:
+                        if name in ("Google Chrome", "Microsoft Edge") and isinstance(error, PlaywrightTimeoutError):
                             try:
-                                self._browser = chromium.launch(
-                                    executable_path=str(binary), headless=self.headless,
-                                    chromium_sandbox=True, timeout=_BROWSER_LAUNCH_TIMEOUT_MS,
-                                    **proxy_options, **chromium_proxy_options,
-                                )
+                                self._browser = launch_clean()
                             except PlaywrightError as clean_error:
                                 raise BrowserAccessError(
-                                    "Не удалось запустить Яндекс Браузер. "
-                                    f"Основной профиль: {self._launch_problem(error)}; "
-                                    f"временный профиль: {self._launch_problem(retry_error)}; "
-                                    f"чистый сеанс: {self._launch_problem(clean_error)}."
+                                    f"Не удалось запустить {name}. Основной профиль: {self._launch_problem(error)}. "
+                                    f"Чистый сеанс: {self._launch_problem(clean_error)}."
                                 ) from clean_error
                             self.launch_notice = (
-                                "Основной и временный профили Яндекс Браузера не открылись; "
-                                "обход запущен в чистом сеансе без сохранённых cookies."
+                                f"Основной профиль {name} не ответил вовремя. Обход запущен в чистом сеансе."
                             )
+                        elif name == "Яндекс Браузер" and retry_yandex_profile(error):
+                            self._temporary_profile = TemporaryDirectory(
+                                prefix="web-parser-yandex-profile-", ignore_cleanup_errors=True,
+                            )
+                            try:
+                                self._context = launch_persistent(self._temporary_profile.name)
+                            except PlaywrightError as retry_error:
+                                try:
+                                    self._browser = launch_clean()
+                                except PlaywrightError as clean_error:
+                                    raise BrowserAccessError(
+                                        "Не удалось запустить Яндекс Браузер. "
+                                        f"Основной профиль: {self._launch_problem(error)}; "
+                                        f"временный профиль: {self._launch_problem(retry_error)}; "
+                                        f"чистый сеанс: {self._launch_problem(clean_error)}."
+                                    ) from clean_error
+                                self.launch_notice = (
+                                    "Основной и временный профили Яндекс Браузера не открылись; "
+                                    "обход запущен в чистом сеансе без сохранённых cookies."
+                                )
+                            else:
+                                self.launch_notice = (
+                                    "Основной профиль Яндекс Браузера не открылся: "
+                                    f"{self.profile_dir}. Обход запущен с временным профилем "
+                                    "без сохранённых cookies."
+                                )
                         else:
-                            self.launch_notice = (
-                                "Основной профиль Яндекс Браузера не открылся: "
-                                f"{self.profile_dir}. Обход запущен с временным профилем "
-                                "без сохранённых cookies."
-                            )
+                            raise
             if self._context is None and self._browser is not None:
                 self._context = self._browser.new_context(locale="ru-RU")
             if self._context is None:
@@ -255,17 +277,12 @@ class BrowserSession:
             self._page = pages[0] if pages else self._context.new_page()
             for stale_page in pages[1:]:
                 stale_page.close()
+            self._tab_interrupted = False
+            self._context_closed = False
+            self._interruption_reported = False
             if self._on_interruption is not None:
-                self._interruption_reported = False
-                self._page.on(
-                    "crash", lambda _page: self._report_interruption("Вкладка браузера аварийно завершилась."),
-                )
-                self._page.on(
-                    "close", lambda _page: self._report_interruption("Рабочая вкладка закрылась во время обхода."),
-                )
-                self._context.on(
-                    "close", lambda _context: self._report_interruption("Контекст браузера закрылся во время обхода."),
-                )
+                self._watch_page(self._page)
+                self._context.on("close", self._on_context_closed)
             self._navigated_once = False
         except BrowserAccessError:
             try:
@@ -291,6 +308,44 @@ class BrowserSession:
                 f"Не удалось запустить {name} через Playwright: {self._safe_error(error)}"
             ) from error
         return self
+
+    def reopen_page(self) -> bool:
+        """Restore a lost tab on the same connection if its browser context is still open."""
+        self._check_cancelled()
+        context, old_page = self._context, self._page
+        if context is None or old_page is None or self._context_closed:
+            return False
+        if not self._tab_interrupted and old_page.is_closed() is not True:
+            return False
+        try:
+            new_page = context.new_page()
+        except PlaywrightError as error:
+            if browser_interruption_reason(error) is not None:
+                return False
+            raise BrowserSessionClosed(f"Не удалось открыть рабочую вкладку: {self._safe_error(error)}") from error
+        self._page = new_page
+        self._tab_interrupted = False
+        self._interruption_reported = False
+        if self._on_interruption is not None:
+            self._watch_page(new_page)
+        if not old_page.is_closed():
+            with suppress(PlaywrightError):
+                old_page.close()
+        return True
+
+    def _watch_page(self, page: Page) -> None:
+        page.on("crash", lambda tab: self._on_tab_interrupted(tab, "Вкладка браузера аварийно завершилась."))
+        page.on("close", lambda tab: self._on_tab_interrupted(tab, "Рабочая вкладка закрылась во время обхода."))
+
+    def _on_tab_interrupted(self, page: Page, reason: str) -> None:
+        if page is self._page:
+            self._tab_interrupted = True
+            self._report_interruption(reason)
+
+    def _on_context_closed(self, context: BrowserContext) -> None:
+        if context is self._context:
+            self._context_closed = True
+            self._report_interruption("Контекст браузера закрылся во время обхода.")
 
     def _report_interruption(self, reason: str) -> None:
         if (

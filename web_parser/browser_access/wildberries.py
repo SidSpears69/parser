@@ -120,57 +120,53 @@ class WildberriesBrowserSession(BrowserNavigation):
                 self._begin_navigation()
                 try:
                     navigation_response = self._navigate(page, url, wait_until="domcontentloaded", state=navigation)
+                    if navigation_response is not None:
+                        last_status = navigation_response.status
+                        self._check_access_response(page, last_status)
+                    read_candidates()
+                    if documents:
+                        return documents[-1]
+                    if navigation_response is None:
+                        last_problem = "пустой ответ браузера"
+                        continue
+                    if self._strict_access:
+                        raise_if_captcha(page, last_status)
+                    if not navigation_response.ok and navigation_response.status not in (403, 498):
+                        last_problem = f"HTTP {last_status}"
+                        if retryable_status(navigation_response.status):
+                            continue
+                        raise BrowserAccessError(f"Сервер вернул {last_problem}.")
+                    wait_seconds = (
+                        _WILDBERRIES_JSON_FIRST_WAIT_SECONDS if attempt == 1 and not retry_challenge
+                        else _WILDBERRIES_JSON_RETRY_WAIT_SECONDS
+                    )
+                    deadline = time.monotonic() + wait_seconds
+                    while not documents and time.monotonic() < deadline:
+                        self._check_cancelled()
+                        page.wait_for_timeout(1_000)
+                        read_candidates()
+                        if self._strict_access and not documents:
+                            raise_if_captcha(page, last_status)
+                    if documents:
+                        return documents[-1]
+                    if self._strict_access and last_status in (403, 498):
+                        self._check_access_response(page, last_status)
+                        raise_if_captcha(page, last_status)
+                        break
                 except (PlaywrightError, BrowserProxyConnectionFailed) as error:
+                    if isinstance(error, PlaywrightError):
+                        self._check_browser_interruption(error)
                     read_candidates()
                     if documents:
                         return documents[-1]
                     if isinstance(error, BrowserProxyConnectionFailed):
                         raise
                     last_problem = f"ошибка браузера: {self._safe_error(error)}"
-                    continue
-                if navigation_response is not None:
-                    self._check_access_response(page, navigation_response.status)
-                read_candidates()
-                if documents:
-                    return documents[-1]
-                if self._strict_access and navigation_response is not None:
-                    raise_if_captcha(page, navigation_response.status)
-                if navigation_response is None:
-                    last_problem = "пустой ответ браузера"
-                    continue
-                last_status = navigation_response.status
-                if not navigation_response.ok and navigation_response.status not in (403, 498):
-                    last_problem = f"HTTP {navigation_response.status}"
-                    if retryable_status(navigation_response.status):
-                        continue
-                    raise BrowserAccessError(f"Сервер вернул {last_problem}.")
-                wait_seconds = (
-                    _WILDBERRIES_JSON_FIRST_WAIT_SECONDS if attempt == 1 and not retry_challenge
-                    else _WILDBERRIES_JSON_RETRY_WAIT_SECONDS
-                )
-                deadline = time.monotonic() + wait_seconds
-                while not documents and time.monotonic() < deadline:
-                    self._check_cancelled()
-                    try:
-                        page.wait_for_timeout(1_000)
-                    except PlaywrightError as error:
-                        self._check_browser_interruption(error)
-                        last_problem = f"ошибка браузера: {self._safe_error(error)}"
-                        break
-                    read_candidates()
-                    if self._strict_access and not documents:
-                        raise_if_captcha(page, last_status)
-                if documents:
-                    return documents[-1]
-                if self._strict_access and last_status in (403, 498):
-                    self._check_access_response(page, last_status)
-                    raise_if_captcha(page, last_status)
-                    break
             if last_status in (403, 498):
                 raise BrowserAccessDenied(
                     last_status, "в браузере не появился JSON товаров Wildberries.",
                 )
-            self._check_http_proxy_after_reset(navigation)
+            self._check_http_proxy_after_navigation_failure(navigation)
             message = f"В открытой выдаче Wildberries {last_problem}. Попыток: {self.attempts}."
             document_statuses = navigation.document_statuses
             navigation_aborted = navigation.aborted

@@ -18,11 +18,13 @@ class SitePage(SiteWalkPage):
         *, proxy_provider: Callable[[], WalkProxyRoutes | None] = lambda: None,
         proxy_secrets: Callable[[], tuple[str, ...]] = lambda: (),
         extra_secrets: Callable[[], tuple[str, ...]] = lambda: (),
+        captcha_api_key_provider: Callable[[], str] = lambda: "",
         log_root: Path | None = None,
     ):
         super().__init__(
             site, parent, proxy_provider=proxy_provider, proxy_secrets=proxy_secrets,
-            extra_secrets=extra_secrets, log_root=log_root,
+            extra_secrets=extra_secrets, captcha_api_key_provider=captcha_api_key_provider,
+            log_root=log_root,
         )
         self.source_schedule_enabled.toggled.connect(self._toggle_source_schedule)
         self.schedule_enabled.toggled.connect(self._toggle_schedule)

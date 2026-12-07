@@ -4,7 +4,7 @@ from pathlib import Path
 import tempfile
 from unittest.mock import Mock
 
-from playwright.sync_api import Error as PlaywrightError
+from playwright.sync_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
 
 from web_parser.browser_access import BrowserAccessError, BrowserPageAccess, browser_profile_dir
 from web_parser.browser_discovery import BrowserInstallation
@@ -14,6 +14,41 @@ from .base import BINARY, CHROME, URL, BrowserAccessTestCase
 
 
 class BrowserProfileTests(BrowserAccessTestCase):
+    def test_profile_timeout_starts_clean_session_on_the_same_route_in_chrome_and_edge(self):
+        proxy = {"server": "http://proxy.example:8080"}
+        chromium = self.playwright.chromium
+        chromium.launch_persistent_context.side_effect = PlaywrightTimeoutError("Timeout 20000ms exceeded.")
+        for name in ("Google Chrome", "Microsoft Edge"):
+            chromium.reset_mock()
+            installation = BrowserInstallation(name, BINARY)
+            with self.subTest(browser=name), tempfile.TemporaryDirectory() as folder:
+                profile = Path(folder)
+                preferences = profile / "Preferences"
+                preferences.write_text("existing profile", encoding="utf-8")
+                with BrowserPageAccess(installation, 0, profile_dir=profile, proxy=proxy) as access:
+                    self.assertIn("чистом сеансе", access.launch_notice or "")
+                    self.assertEqual(access.fetch(URL).status, 200)
+                self.assertEqual(preferences.read_text(encoding="utf-8"), "existing profile")
+
+                chromium.launch_persistent_context.assert_called_once()
+                chromium.launch.assert_called_once_with(
+                    executable_path=str(BINARY), headless=False, chromium_sandbox=True, timeout=20_000, proxy=proxy,
+                )
+                self.browser.close.assert_called_once_with()
+
+    def test_chrome_reports_both_startup_errors_if_clean_session_also_fails(self):
+        chromium = self.playwright.chromium
+        chromium.launch_persistent_context.side_effect = PlaywrightTimeoutError("Timeout 20000ms exceeded.")
+        chromium.launch.side_effect = PlaywrightError("Chrome did not start")
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaisesRegex(BrowserAccessError, "Не удалось запустить Google Chrome") as caught:
+                with self.access(profile_dir=Path(folder)):
+                    pass
+
+        self.assertIn("Timeout 20000ms exceeded", str(caught.exception))
+        self.assertIn("Чистый сеанс: Chrome did not start", str(caught.exception))
+        chromium.launch.assert_called_once()
+
     def test_dedicated_persistent_profile_is_used_for_chromium(self):
         with tempfile.TemporaryDirectory() as folder:
             profile = Path(folder) / "browser-profile"

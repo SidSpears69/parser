@@ -105,6 +105,7 @@ class SettingsTests(UiTestCase):
         self.assertTrue(page.interval.isEnabled())
         self.assertEqual(page.token.echoMode(), QLineEdit.EchoMode.Password)
         self.assertEqual(page.ftp_password.echoMode(), QLineEdit.EchoMode.Password)
+        self.assertEqual(self.window.captcha_api_key.echoMode(), QLineEdit.EchoMode.Password)
 
     def test_clickable_controls_use_hand_cursor_only_when_enabled(self):
         page = self.window.pages[SITES[0]]
@@ -126,6 +127,7 @@ class SettingsTests(UiTestCase):
     def test_configuration_round_trip_restores_each_tab(self):
         first = self.window.pages[SITES[0]]
         second = self.window.pages[SITES[1]]
+        self.window.captcha_api_key.setText("captcha-secret")
         proxy_server, proxy_username, proxy_password = self.window.proxy_editor.slots[0]
         proxy_server.setText("http://ru-proxy.example:8080")
         proxy_username.setText("proxy-user")
@@ -163,6 +165,8 @@ class SettingsTests(UiTestCase):
             self.assertNotIn("secret-password", raw)
             self.assertNotIn("proxy-secret", raw)
             self.assertNotIn("third-secret", raw)
+            self.assertNotIn("captcha-secret", raw)
+            self.window.captcha_api_key.clear()
             proxy_server.clear()
             proxy_username.clear()
             proxy_password.clear()
@@ -183,9 +187,11 @@ class SettingsTests(UiTestCase):
             {site: page.settings() for site, page in self.window.pages.items()}, expected
         )
         self.assertEqual(self.window.proxy_settings(), expected_proxy)
+        self.assertEqual(self.window.captcha_api_key.text(), "captcha-secret")
 
     def test_settings_survive_restart_without_manual_export(self):
         page = self.window.pages[SITES[0]]
+        self.window.captcha_api_key.setText("captcha-secret")
         page.source_url.setText("https://example.org/products.json")
         page.token.setText("private-token")
         page.source_schedule_enabled.setChecked(True)
@@ -200,7 +206,7 @@ class SettingsTests(UiTestCase):
         QTest.qWait(800)
         self.assertTrue(settings_path.exists())
         saved = settings_path.read_text(encoding="utf-8")
-        for secret in ("private-token", "ftp-secret", "proxy-secret"):
+        for secret in ("private-token", "ftp-secret", "proxy-secret", "captcha-secret"):
             self.assertNotIn(secret, saved)
 
         self.window.close()
@@ -212,6 +218,7 @@ class SettingsTests(UiTestCase):
             self.assertEqual(restored.source_schedule_time.time(), QTime(7, 15))
             self.assertTrue(restored.source_schedule_enabled.isChecked())
             self.assertEqual(restored.ftp_password.text(), "ftp-secret")
+            self.assertEqual(reopened.captcha_api_key.text(), "captcha-secret")
             self.assertEqual(reopened.proxy_settings(), self.window.proxy_settings())
         finally:
             reopened.close()

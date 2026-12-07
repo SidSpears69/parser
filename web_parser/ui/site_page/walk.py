@@ -103,6 +103,7 @@ class SiteWalkPage(SiteLinksPage):
         thread = BrowserWalkThread(
             self.site, installation, self._product_links, self.pause.value(), self,
             proxy_routes=proxy_routes, ftp_settings=self.settings()["ftp"],
+            captcha_api_key=self._captcha_api_key_provider(),
         )
         self._walk_thread = thread
         self._clear_ozon_results()
@@ -172,7 +173,8 @@ class SiteWalkPage(SiteLinksPage):
                 )
                 detail = f"карточек: {len(self._ozon_results.get(product_id, ()))}; {access_detail}"
             else:
-                detail = f"карточек: {len(self._yandex_results.get(product_id, ()))}; HTTP {status}"
+                http_status = f"HTTP {status}" if status else "HTTP-статус неизвестен"
+                detail = f"карточек: {len(self._yandex_results.get(product_id, ()))}; {http_status}"
             if direct:
                 detail += "; без прокси"
             self.run_status.setText(f"Загружено {index}/{total}: {marketplace}, товар {product_id}, {detail}.")
@@ -299,6 +301,8 @@ class SiteWalkPage(SiteLinksPage):
                 self.ftp_status.setText(
                     f"{summary} Загружено фото: {result.uploaded_images}. JSON: {_soft_wrap(result.remote_json)}"
                 )
+                for photo_error in result.photo_errors:
+                    self.log.append_error("", "", f"FTP: частичная выгрузка выполнена. {photo_error}")
             elif thread.ftp_error is not None:
                 self.ftp_status.setText(f"Ошибка выгрузки: {thread.ftp_error}")
                 self.log.append_error("", "", f"FTP: {thread.ftp_error}")

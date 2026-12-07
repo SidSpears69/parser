@@ -1,7 +1,7 @@
 """Load marketplace pages and validate the rendered HTML."""
 
-import os
-from urllib.parse import urlsplit
+from contextlib import suppress
+from urllib.parse import parse_qs, urldefrag, urlsplit
 
 from playwright.sync_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
 
@@ -39,6 +39,23 @@ class BrowserPageAccess(WildberriesBrowserSession):
 
     _last_yandex_url: str | None = None
 
+    def _yandex_results_ready(self, requested_url: str) -> bool:
+        """Check that the current tab contains the requested search after a challenge."""
+        page = self.page
+        current = urlsplit(page.url)
+        requested = urlsplit(requested_url)
+        if not is_yandex_market_url(page.url) or not current.path.lower().startswith("/search"):
+            return False
+        requested_query = parse_qs(requested.query, keep_blank_values=True)
+        current_query = parse_qs(current.query, keep_blank_values=True)
+        if any(current_query.get(key) != values for key, values in requested_query.items()):
+            return False
+        try:
+            raise_if_yandex_captcha(page)
+        except YandexCaptchaDenied:
+            return False
+        return page.evaluate(_YANDEX_SEARCH_STATE) in ("results", "empty")
+
     def fetch(self, url: str, *, attempts: int | None = None) -> PageSnapshot:
         """Return nonempty HTML or fail after bounded retries and delays."""
         max_attempts = self.attempts if attempts is None else attempts
@@ -51,6 +68,7 @@ class BrowserPageAccess(WildberriesBrowserSession):
 
         yandex_market = is_yandex_market_url(url)
         yandex_search = yandex_market and urlsplit(url).path.lower().startswith("/search")
+        ozon_page = is_ozon_url(url)
         last_problem = "ответ отсутствует"
         navigation = NavigationState()
         attempt = 0
@@ -63,7 +81,8 @@ class BrowserPageAccess(WildberriesBrowserSession):
                 previous_url = page.url if yandex_market else ""
                 try:
                     response = self._navigate(
-                        page, url, wait_until="domcontentloaded" if yandex_market else "load", state=navigation,
+                        page, url, wait_until="domcontentloaded" if yandex_market or ozon_page else "load",
+                        state=navigation,
                     )
                 except PlaywrightError:
                     self._check_cancelled()
@@ -81,7 +100,7 @@ class BrowserPageAccess(WildberriesBrowserSession):
                 self._check_access_response(page, response.status)
                 if self._strict_access and not yandex_market:
                     raise_if_captcha(page, response.status)
-                ozon_challenge = response.status == 403 and is_ozon_url(url)
+                ozon_challenge = response.status == 403 and ozon_page
                 wildberries_challenge = response.status == 498 and is_wildberries_url(url)
                 if not response.ok and not (ozon_challenge or wildberries_challenge):
                     last_problem = f"HTTP {response.status}"
@@ -179,11 +198,45 @@ class BrowserPageAccess(WildberriesBrowserSession):
                 return PageSnapshot(url, page.url, response.status, html, attempt)
             except YandexCaptchaDenied as error:
                 if captcha_solved is None:
+                    # The site may navigate by itself while the challenge is
+                    # being solved. Record the actual document response.
+                    challenge_url = urldefrag(page.url).url
+                    document_statuses: list[tuple[str, int]] = []
+
+                    def capture_document(document_response):
+                        with suppress(PlaywrightError):
+                            request = document_response.request
+                            if request.is_navigation_request() and request.frame == page.main_frame:
+                                document_statuses.append((
+                                    urldefrag(document_response.url).url, document_response.status,
+                                ))
+
+                    page.on("response", capture_document)
                     try:
-                        captcha_solved = self._solve_yandex_captcha(error)
-                    except YandexCaptchaDenied as service_error:
-                        error = service_error
+                        try:
+                            captcha_solved = self._solve_yandex_captcha(error)
+                        except YandexCaptchaDenied as service_error:
+                            error = service_error
+                            captcha_solved = False
+                        self._check_cancelled()
+                        if captcha_solved and yandex_search and self._yandex_results_ready(url):
+                            html = page.content()
+                            self._check_cancelled()
+                            if html.strip():
+                                self._last_yandex_url = url
+                                final_url = urldefrag(page.url).url
+                                status = next((code for observed_url, code in reversed(document_statuses)
+                                               if observed_url == final_url), None)
+                                if status is None and final_url == challenge_url:
+                                    status = error.status
+                                # 0 means the final document response was not observed.
+                                return PageSnapshot(url, page.url, status if status is not None else 0, html, attempt)
+                    except PlaywrightError as browser_error:
+                        self._check_browser_interruption(browser_error)
                         captcha_solved = False
+                    finally:
+                        with suppress(PlaywrightError):
+                            page.remove_listener("response", capture_document)
                     last_captcha_error = error
             except BrowserAccessError:
                 raise
@@ -197,14 +250,14 @@ class BrowserPageAccess(WildberriesBrowserSession):
                 f"{last_captcha_error} Попыток: {attempt}. Страница недоступна.",
             )
             raise last_captcha_error
-        self._check_http_proxy_after_reset(navigation)
-        if is_ozon_url(url) and self._check_socks5_after_failed_navigation(page, navigation):
+        self._check_http_proxy_after_navigation_failure(navigation)
+        if ozon_page and self._check_socks5_after_failed_navigation(page, navigation):
             last_problem += ". Контрольный HTTPS-запрос через SOCKS5 выполнен"
         raise BrowserFetchFailed(
             f"Не удалось получить страницу {url}. Попыток: {max_attempts}; {last_problem}."
         )
 
-    def check_yandex_captcha(self) -> None:
+    def check_yandex_captcha(self) -> bool:
         """Detect a challenge that appeared after navigation, while cards were loading."""
         self._check_cancelled()
         try:
@@ -212,12 +265,15 @@ class BrowserPageAccess(WildberriesBrowserSession):
         except YandexCaptchaDenied as error:
             if not self._last_yandex_url or not self._solve_yandex_captcha(error):
                 raise
-            # The caller owns the navigation budget and must reload the page.
+            if self._yandex_results_ready(self._last_yandex_url):
+                return True
+            # The caller owns the navigation budget when a reload is needed.
             error.solved = True
             raise
+        return False
 
     def _solve_yandex_captcha(self, error: YandexCaptchaDenied) -> bool:
-        api_key = os.environ.get("WEB_PARSER_2CAPTCHA_API_KEY", "").strip()
+        api_key = (self._captcha_api_key or "").strip()
         if not api_key:
             return False
         try:

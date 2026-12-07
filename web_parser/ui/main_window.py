@@ -99,6 +99,18 @@ class MainWindow(QMainWindow):
         self.proxy_settings_button.toggled.connect(self._toggle_proxy_details)
         settings_layout.addWidget(self.proxy_section)
 
+        self.captcha_section, captcha_layout = section("Капча Яндекс Маркета")
+        captcha_hint = label(
+            "Ключ API RuCaptcha для автоматического решения капчи. "
+            "Распознавание оплачивается по тарифам сервиса.", "hint",
+        )
+        captcha_hint.setWordWrap(True)
+        captcha_layout.addWidget(captcha_hint)
+        self.captcha_api_key = field("API-ключ RuCaptcha", "captchaApiKey", secret=True)
+        self.captcha_api_key.setAccessibleName("API-ключ RuCaptcha")
+        captcha_layout.addWidget(self.captcha_api_key)
+        settings_layout.addWidget(self.captcha_section)
+
         self.email_section, email_layout = section("Уведомления по почте")
         self.email_enabled = QCheckBox("Отправлять письма администратору")
         email_header = QHBoxLayout()
@@ -209,7 +221,8 @@ class MainWindow(QMainWindow):
                 site,
                 proxy_provider=self.browser_proxy_routes,
                 proxy_secrets=self.proxy_editor.secrets,
-                extra_secrets=lambda: (self.email_password.text(),),
+                extra_secrets=lambda: (self.email_password.text(), self.captcha_api_key.text()),
+                captcha_api_key_provider=self.captcha_api_key_value,
                 log_root=log_root,
             )
             self.pages[site] = page
@@ -312,6 +325,7 @@ class MainWindow(QMainWindow):
         config.save(
             path, {site: page.settings() for site, page in self.pages.items()},
             self.proxy_settings(), self.email_settings(),
+            captcha_api_key=self.captcha_api_key_value(),
         )
         self.statusBar().showMessage(f"Настройки сохранены в {Path(path).name}")
 
@@ -352,6 +366,7 @@ class MainWindow(QMainWindow):
         self.email_security.currentIndexChanged.connect(self._schedule_settings_save)
         self.proxy_editor.changed.connect(self._schedule_settings_save)
         self.email_enabled.toggled.connect(self._schedule_settings_save)
+        self.captcha_api_key.textChanged.connect(self._schedule_settings_save)
 
     @Slot()
     def _schedule_settings_save(self) -> None:
@@ -370,6 +385,7 @@ class MainWindow(QMainWindow):
                 self._settings_path,
                 {site: page.settings() for site, page in self.pages.items()},
                 self.proxy_settings(), self.email_settings(),
+                captcha_api_key=self.captcha_api_key_value(),
             )
         except (OSError, ValueError) as error:
             self.statusBar().showMessage(f"Не удалось сохранить настройки: {error}")
@@ -388,6 +404,7 @@ class MainWindow(QMainWindow):
                 self.pages[site].apply_settings(loaded.sites[site])
             self._apply_proxy_settings(loaded.proxy_pool)
             self._apply_email_settings(loaded.email)
+            self.captcha_api_key.setText(loaded.captcha_api_key)
             if self._emergency_stopped:
                 for page in self.pages.values():
                     page.emergency_stop()
@@ -398,6 +415,9 @@ class MainWindow(QMainWindow):
 
     def proxy_settings(self) -> list[dict[str, str]]:
         return self.proxy_editor.settings()
+
+    def captcha_api_key_value(self) -> str:
+        return self.captcha_api_key.text().strip()
 
     def browser_proxy_routes(self) -> WalkProxyRoutes:
         return self._proxy_pool.routes_for_walk(self.proxy_settings())
@@ -577,6 +597,7 @@ class MainWindow(QMainWindow):
         editable = not any(page.walk_pending for page in self.pages.values()) and not self._close_pending
         self.load_config_button.setEnabled(editable)
         self.proxy_section.setEnabled(editable)
+        self.captcha_section.setEnabled(editable)
         self.email_section.setEnabled(editable)
         self.resume_button.setEnabled(self._emergency_stopped and editable)
         self.update_button.setEnabled(

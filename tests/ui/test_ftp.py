@@ -79,6 +79,14 @@ class FTPPageTests(UiTestCase):
             self.page.ftp_status.text().replace("\u200b", ""),
         )
 
+    def test_partial_publication_distinguishes_photo_timeout_from_failed_upload(self):
+        self._walk(lambda *_args, **_kwargs: FTPExportResult(
+            "/exports/processed_products.json", 2, 2, preserved_products=1,
+            photo_errors=("Фото №5: превышено время ожидания. Попыток: 2.",),
+        ))
+        self.assertIn("FTP: частичная выгрузка выполнена. Фото №5", self.page.log.editor.toPlainText())
+        self.assertIn("Обновлено: 1 ID. Сохранено прежних: 1", self.page.ftp_status.text())
+
     def test_failed_upload_is_logged_without_exposing_password(self):
         self._walk(lambda *_args, **_kwargs: (_ for _ in ()).throw(
             FTPExportError("FTP отклонил запись файла."),

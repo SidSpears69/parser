@@ -99,6 +99,7 @@ class WalkTests(UiTestCase):
 
     def test_start_visits_all_urls_in_json_order_and_logs_page_error(self):
         page = self.window.pages[SITES[0]]
+        self.window.captcha_api_key.setText("configured-captcha-key")
         server, username, password = self.window.proxy_editor.slots[0]
         server.setText("http://ru-proxy.example:8080")
         username.setText("proxy-user")
@@ -169,6 +170,7 @@ class WalkTests(UiTestCase):
         self.assertEqual(created[0][0], chrome)
         self.assertEqual(created[0][1], page.pause.value())
         self.assertFalse(created[0][2]["headless"])
+        self.assertEqual(created[0][2]["captcha_api_key"], "configured-captcha-key")
         self.assertEqual(created[0][2]["proxy"], {
             "server": "http://ru-proxy.example:8080",
             "username": "proxy-user", "password": "proxy-secret",

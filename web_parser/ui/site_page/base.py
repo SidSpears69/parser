@@ -69,11 +69,13 @@ class SitePageBase(QWidget):
             *, proxy_provider: Callable[[], WalkProxyRoutes | None] = lambda: None,
             proxy_secrets: Callable[[], tuple[str, ...]] = lambda: (),
             extra_secrets: Callable[[], tuple[str, ...]] = lambda: (),
+            captcha_api_key_provider: Callable[[], str] = lambda: "",
             log_root: Path | None = None,
     ):
         super().__init__(parent)
         self.site = site
         self._proxy_provider = proxy_provider
+        self._captcha_api_key_provider = captcha_api_key_provider
         self._available_browsers: dict[str, BrowserInstallation] = {}
         self._walk_thread: BrowserWalkThread | None = None
         self._links_thread: ProductLinksFetchThread | None = None

@@ -11,9 +11,10 @@ from urllib.parse import urljoin, urlsplit, urlunsplit
 from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
-from web_parser.browser_access import BrowserPageAccess
+from web_parser.browser_access import BrowserPageAccess, BrowserSessionClosed
 from web_parser.browser_access.checks import raise_if_captcha
 from web_parser.layout_monitor import browser_fallback_fields, report_layout_fallback
+from web_parser.network_errors import browser_interruption_reason
 
 
 _RESULT_LIMIT = 6
@@ -243,4 +244,7 @@ def parse_ozon_search(
         report_layout_fallback(on_layout_change, browser_fallback_fields(raw_cards))
         return products
     except PlaywrightError as error:
+        reason = browser_interruption_reason(error)
+        if reason is not None:
+            raise BrowserSessionClosed(reason) from error
         raise OzonError(f"Не удалось прочитать выдачу Ozon: {error}") from error

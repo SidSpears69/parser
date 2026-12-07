@@ -23,7 +23,6 @@ YANDEX_URL = "https://market.yandex.ru/search?text=rope"
 class BrowserAccessTestCase(unittest.TestCase):
     def setUp(self) -> None:
         self.sleep = Mock()
-        self.enterContext(patch.dict("os.environ", {"WEB_PARSER_2CAPTCHA_API_KEY": ""}))
         self.playwright_patcher = patch("web_parser.browser_access.session.sync_playwright")
         self.stealth_patcher = patch("web_parser.browser_access.session.Stealth")
         self.start_playwright = self.playwright_patcher.start()
