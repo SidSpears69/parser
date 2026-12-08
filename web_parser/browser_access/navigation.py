@@ -7,6 +7,7 @@ from typing import Literal
 from urllib.parse import urlsplit
 
 from playwright.sync_api import Error as PlaywrightError, Page, Response
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 from web_parser.browser_access.checks import AUTH_OR_RATE_LIMIT_STATUSES, is_ozon_url
 from web_parser.browser_access.models import (
@@ -195,7 +196,7 @@ class BrowserNavigation(BrowserSession):
         error = state.error
         if (
             error is None or any(not 200 <= code < 400 for code in state.document_statuses)
-            or not _HTTP_PROXY_PROBE_ERROR.match(str(error))
+            or not (isinstance(error, PlaywrightTimeoutError) or _HTTP_PROXY_PROBE_ERROR.match(str(error)))
         ):
             return
         failure = self.http_proxy_failure()

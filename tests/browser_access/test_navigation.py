@@ -246,6 +246,22 @@ class BrowserNavigationTests(BrowserAccessTestCase):
                 self.assertEqual(self.page.goto.call_count, 3)
                 probe.assert_called_once_with(proxy)
 
+    def test_navigation_timeout_checks_http_proxy_after_retries(self):
+        proxy = {"server": "http://proxy.example:8080"}
+        self.page.goto.side_effect = PlaywrightTimeoutError("Page.goto: Timeout 30000ms exceeded.")
+        for status, expected in ((502, BrowserProxyConnectionFailed), (200, BrowserFetchFailed)):
+            self.page.goto.reset_mock()
+            with (
+                self.subTest(status=status),
+                patch("web_parser.browser_access.navigation.http_proxy_gateway_status", return_value=status) as probe,
+                self.access(proxy=proxy, strict_access=True) as access,
+            ):
+                with self.assertRaises(expected) as caught:
+                    access.fetch(OZON_URL)
+                self.assertIs(type(caught.exception), expected)
+                self.assertEqual(self.page.goto.call_count, 3)
+                probe.assert_called_once_with(proxy)
+
     def test_reset_checks_http_proxy_after_an_earlier_successful_document_response(self):
         proxy = {"server": "http://proxy.example:8080"}
         reset = PlaywrightError(f"Page.goto: net::ERR_CONNECTION_RESET at {YANDEX_URL}")
