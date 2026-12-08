@@ -243,6 +243,8 @@ class BrowserPageAccess(WildberriesBrowserSession):
             except PlaywrightError as error:
                 self._check_browser_interruption(error)
                 last_problem = f"ошибка браузера: {self._safe_error(error)}"
+                if ozon_page and attempt == 1 and attempt < max_attempts and navigation.timed_out:
+                    self._check_http_proxy_after_navigation_failure(navigation)
         if last_captcha_error is not None:
             # Preserve any solver error while reporting the shared navigation budget.
             last_captcha_error.attempts = attempt
@@ -250,12 +252,13 @@ class BrowserPageAccess(WildberriesBrowserSession):
                 f"{last_captcha_error} Попыток: {attempt}. Страница недоступна.",
             )
             raise last_captcha_error
-        self._check_http_proxy_after_navigation_failure(navigation)
+        proxy_diagnostic = self._check_http_proxy_after_navigation_failure(navigation)
         if ozon_page and self._check_socks5_after_failed_navigation(page, navigation):
             last_problem += ". Контрольный HTTPS-запрос через SOCKS5 выполнен"
-        raise BrowserFetchFailed(
-            f"Не удалось получить страницу {url}. Попыток: {max_attempts}; {last_problem}."
-        )
+        message = f"Не удалось получить страницу {url}. Попыток: {max_attempts}; {last_problem}."
+        if proxy_diagnostic:
+            message += f" {proxy_diagnostic}"
+        raise BrowserFetchFailed(message)
 
     def check_yandex_captcha(self) -> bool:
         """Detect a challenge that appeared after navigation, while cards were loading."""

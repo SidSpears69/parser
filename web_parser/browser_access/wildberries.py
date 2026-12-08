@@ -166,8 +166,10 @@ class WildberriesBrowserSession(BrowserNavigation):
                 raise BrowserAccessDenied(
                     last_status, "в браузере не появился JSON товаров Wildberries.",
                 )
-            self._check_http_proxy_after_navigation_failure(navigation)
+            proxy_diagnostic = self._check_http_proxy_after_navigation_failure(navigation)
             message = f"В открытой выдаче Wildberries {last_problem}. Попыток: {self.attempts}."
+            if proxy_diagnostic:
+                message += f" {proxy_diagnostic}"
             document_statuses = navigation.document_statuses
             navigation_aborted = navigation.aborted
             if navigation_aborted and document_statuses:

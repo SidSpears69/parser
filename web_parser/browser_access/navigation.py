@@ -23,6 +23,7 @@ from web_parser.socks5_relay import responds_to_socks5_greeting
 _NAVIGATION_TIMEOUT_MS = 30_000
 # Playwright can leave the API name blank while retaining the colon separator.
 _NAVIGATION_ERROR_PREFIX = r"(?:(?:Page\.goto)?:[ \t]*)?"
+_NAVIGATION_TIMEOUT = re.compile(rf"^{_NAVIGATION_ERROR_PREFIX}Timeout \d+ms exceeded\.(?:\s|$)")
 _PROXY_CONNECTION_ERROR = re.compile(
     rf"^{_NAVIGATION_ERROR_PREFIX}(?:net::ERR_PROXY_CONNECTION_FAILED|NS_ERROR_PROXY_CONNECTION_REFUSED)(?:\s|$)"
 )
@@ -48,6 +49,12 @@ class NavigationState:
 
     document_statuses: list[int] = field(default_factory=list)
     error: PlaywrightError | None = None
+
+    @property
+    def timed_out(self) -> bool:
+        return isinstance(self.error, PlaywrightTimeoutError) or (
+            self.error is not None and _NAVIGATION_TIMEOUT.match(str(self.error)) is not None
+        )
 
     @property
     def aborted(self) -> bool:
@@ -191,25 +198,41 @@ class BrowserNavigation(BrowserSession):
         if path in ("/login", "/signin", "/sign-in", "/auth/login"):
             raise BrowserLoginRequired(status, "страница перенаправила на вход в аккаунт.")
 
-    def _check_http_proxy_after_navigation_failure(self, state: NavigationState) -> None:
-        """Confirm a transport failure against a separate destination."""
+    def _check_http_proxy_after_navigation_failure(self, state: NavigationState) -> str | None:
+        """Check the HTTP proxy independently of the failed navigation."""
         error = state.error
         if (
-            error is None or any(not 200 <= code < 400 for code in state.document_statuses)
-            or not (isinstance(error, PlaywrightTimeoutError) or _HTTP_PROXY_PROBE_ERROR.match(str(error)))
+            error is None or not self._strict_access or self.proxy is None
+            or urlsplit(self.proxy["server"]).scheme not in ("http", "https")
+            or not (state.timed_out or _HTTP_PROXY_PROBE_ERROR.match(str(error)))
         ):
-            return
-        failure = self.http_proxy_failure()
+            return None
+        failed_statuses = dict.fromkeys(code for code in state.document_statuses if not 200 <= code < 400)
+        if failed_statuses:
+            codes = ", ".join(f"HTTP {code}" for code in failed_statuses)
+            return f"При навигации получены ответы {codes}. Контрольный CONNECT пропущен."
+        status = self._http_proxy_status(self.proxy)
+        failure = self._http_proxy_gateway_failure(status)
         if failure is not None:
             raise BrowserProxyConnectionFailed(failure) from error
+        if status is None:
+            return "Контрольный CONNECT не вернул HTTP-статус."
+        return f"Ответ прокси на контрольный CONNECT — HTTP {status}."
 
     def http_proxy_failure(self) -> str | None:
         """Report a gateway failure confirmed without contacting the marketplace."""
         if not self._strict_access or self.proxy is None:
             return None
+        return self._http_proxy_gateway_failure(self._http_proxy_status(self.proxy))
+
+    def _http_proxy_status(self, proxy: dict[str, str]) -> int | None:
         self._check_cancelled()
-        status = http_proxy_gateway_status(self.proxy)
+        status = http_proxy_gateway_status(proxy)
         self._check_cancelled()
+        return status
+
+    @staticmethod
+    def _http_proxy_gateway_failure(status: int | None) -> str | None:
         if status in (502, 503, 504):
             return f"Прокси не открыл контрольный HTTPS-туннель (HTTP {status})."
         return None

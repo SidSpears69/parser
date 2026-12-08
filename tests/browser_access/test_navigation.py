@@ -1,7 +1,7 @@
 """Navigation retries, access errors, and request cancellation tests."""
 
 import socket
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from playwright.sync_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
 
@@ -246,21 +246,39 @@ class BrowserNavigationTests(BrowserAccessTestCase):
                 self.assertEqual(self.page.goto.call_count, 3)
                 probe.assert_called_once_with(proxy)
 
-    def test_navigation_timeout_checks_http_proxy_after_retries(self):
+    def test_ozon_timeout_with_failed_gateway_skips_remaining_navigation_retries(self):
+        proxy = {"server": "http://proxy.example:8080"}
+        for error in (
+            PlaywrightTimeoutError("Page.goto: Timeout 30000ms exceeded."),
+            PlaywrightError(": Timeout 30000ms exceeded."),
+        ):
+            self.page.goto.reset_mock()
+            self.page.goto.side_effect = error
+            with (
+                self.subTest(error=type(error)),
+                patch("web_parser.browser_access.navigation.http_proxy_gateway_status", return_value=502) as probe,
+                self.access(proxy=proxy, strict_access=True) as access,
+            ):
+                with self.assertRaisesRegex(BrowserProxyConnectionFailed, "HTTP 502"):
+                    access.fetch(OZON_URL)
+                self.page.goto.assert_called_once()
+                probe.assert_called_once_with(proxy)
+
+    def test_ozon_timeout_reports_inconclusive_proxy_check_after_navigation_retries(self):
         proxy = {"server": "http://proxy.example:8080"}
         self.page.goto.side_effect = PlaywrightTimeoutError("Page.goto: Timeout 30000ms exceeded.")
-        for status, expected in ((502, BrowserProxyConnectionFailed), (200, BrowserFetchFailed)):
+        for status, diagnostic in ((200, "CONNECT — HTTP 200"), (None, "CONNECT не вернул HTTP-статус")):
             self.page.goto.reset_mock()
             with (
                 self.subTest(status=status),
                 patch("web_parser.browser_access.navigation.http_proxy_gateway_status", return_value=status) as probe,
                 self.access(proxy=proxy, strict_access=True) as access,
             ):
-                with self.assertRaises(expected) as caught:
+                with self.assertRaisesRegex(BrowserFetchFailed, diagnostic) as caught:
                     access.fetch(OZON_URL)
-                self.assertIs(type(caught.exception), expected)
+                self.assertIs(type(caught.exception), BrowserFetchFailed)
                 self.assertEqual(self.page.goto.call_count, 3)
-                probe.assert_called_once_with(proxy)
+                self.assertEqual(probe.call_args_list, [call(proxy), call(proxy)])
 
     def test_reset_checks_http_proxy_after_an_earlier_successful_document_response(self):
         proxy = {"server": "http://proxy.example:8080"}
@@ -276,7 +294,7 @@ class BrowserNavigationTests(BrowserAccessTestCase):
         probe.assert_called_once_with(proxy)
         self.assertEqual(self.page.goto.call_count, 3)
 
-    def test_reset_does_not_check_proxy_after_an_earlier_http_denial(self):
+    def test_navigation_failure_does_not_check_proxy_after_an_earlier_http_denial(self):
         request = Mock(frame=self.page.main_frame)
         request.is_navigation_request.return_value = True
 
@@ -284,7 +302,7 @@ class BrowserNavigationTests(BrowserAccessTestCase):
             if self.page.goto.call_count == 1:
                 listener = self.page.on.call_args.args[1]
                 listener(Mock(status=403, url=OZON_URL, request=request))
-            raise PlaywrightError(f"Page.goto: net::ERR_CONNECTION_RESET at {OZON_URL}")
+            raise PlaywrightError(": Timeout 30000ms exceeded.")
 
         self.page.goto.side_effect = navigate
         proxy = {"server": "http://proxy.example:8080"}
@@ -292,8 +310,9 @@ class BrowserNavigationTests(BrowserAccessTestCase):
             patch("web_parser.browser_access.navigation.http_proxy_gateway_status") as probe,
             self.access(attempts=2, proxy=proxy, strict_access=True) as access,
         ):
-            with self.assertRaisesRegex(BrowserFetchFailed, "ERR_CONNECTION_RESET"):
+            with self.assertRaisesRegex(BrowserFetchFailed, "получены ответы HTTP 403") as caught:
                 access.fetch(OZON_URL)
+            self.assertIs(type(caught.exception), BrowserFetchFailed)
         probe.assert_not_called()
 
     def test_tunnel_error_with_working_proxy_stays_a_page_failure(self):
