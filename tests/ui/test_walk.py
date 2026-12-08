@@ -20,9 +20,7 @@ from .base import UiTestCase, sample_wildberries_product
 
 
 class WalkTests(UiTestCase):
-    def _assert_marketplace_denial_logged(
-        self, url_field: str, denial: BrowserAccessDenied, *, continue_marketplace: bool = False,
-    ) -> None:
+    def _assert_marketplace_denial_logged(self, url_field: str, denial: BrowserAccessDenied) -> None:
         page = self.window.pages[SITES[0]]
         links = [ProductLinks(
             str(index), f"https://ozon.example/{index}", f"https://wb.example/{index}",
@@ -86,11 +84,10 @@ class WalkTests(UiTestCase):
         self.assertEqual(visited, [
             url for product in links for url in (
                 product.ozon_url, product.wildberries_url, product.yandex_market_url,
-            ) if continue_marketplace or url != getattr(links[1], url_field)
+            )
         ])
         log = page.log.editor.toPlainText()
-        skipped = 0 if continue_marketplace else 1
-        self.assertIn(f"Загружено: {5 - skipped}; ошибок: 1; пропущено: {skipped}", page.run_status.text())
+        self.assertIn("Загружено: 5; ошибок: 1; пропущено: 0", page.run_status.text())
         self.assertEqual(page.log.editor.document().blockCount(), 1)
         self.assertEqual(log.count(str(denial)), 1)
         self.assertIn(denied_url, log)
@@ -254,21 +251,16 @@ class WalkTests(UiTestCase):
             release.set()
             self._wait_for_walk(page)
 
-    def test_ozon_denial_stops_requests_to_that_marketplace(self):
-        self._assert_marketplace_denial_logged(
-            "ozon_url", BrowserAccessDenied(403),
-        )
+    def test_ozon_denial_is_logged_and_next_url_is_opened(self):
+        self._assert_marketplace_denial_logged("ozon_url", BrowserAccessDenied(403))
 
     def test_wildberries_denial_continues_to_next_product(self):
-        self._assert_marketplace_denial_logged(
-            "wildberries_url", BrowserAccessDenied(498), continue_marketplace=True,
-        )
+        self._assert_marketplace_denial_logged("wildberries_url", BrowserAccessDenied(498))
 
     def test_yandex_captcha_is_logged_once_and_next_url_is_opened(self):
         self._assert_marketplace_denial_logged(
             "yandex_market_url",
             YandexCaptchaDenied(200, "обнаружена капча Яндекс Маркета; страница недоступна."),
-            continue_marketplace=True,
         )
 
     def test_firefox_start_uses_playwright_build_without_stock_installation(self):

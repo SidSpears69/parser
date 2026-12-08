@@ -8,7 +8,7 @@ from unittest.mock import patch
 from web_parser.browser_access import (
     BrowserAccessDenied, BrowserAccessError, BrowserCaptchaDenied, BrowserFetchFailed,
     BrowserProxyAuthenticationRequired, BrowserProxyConnectionFailed, BrowserSessionClosed,
-    PageSnapshot, YandexCaptchaDenied)
+    OzonNavigationTimeout, PageSnapshot, YandexCaptchaDenied)
 from web_parser.browser_discovery import BrowserInstallation
 from web_parser.images import ImageBatch
 from web_parser.ozon import OzonError, OzonSearchNotReady
@@ -421,6 +421,55 @@ class MarketplaceRoutesTests(unittest.TestCase):
                     (product.wildberries_url, self.first_proxy),
                     (product.yandex_market_url, self.first_proxy),
                 ])
+
+    def test_ozon_navigation_timeout_switches_route_and_remembers_success(self):
+        first, second = self.links
+        self.failures[first.ozon_url, self.first_proxy] = OzonNavigationTimeout("таймаут", status=403)
+        worker = self._walk()
+
+        self.assertEqual((worker.loaded, worker.failed), (6, 0))
+        self.assertEqual([route for url, route in self.visited if url == first.ozon_url],
+                         [self.first_proxy, self.second_proxy])
+        self.assertEqual([route for url, route in self.visited if url == second.ozon_url],
+                         [self.second_proxy])
+        self.visited.clear()
+        self._walk((first,))
+        self.assertEqual([route for url, route in self.visited if url == first.ozon_url],
+                         [self.second_proxy])
+
+    def test_ozon_navigation_timeout_tries_direct_after_both_proxies(self):
+        product = self.links[0]
+        for route in (self.first_proxy, self.second_proxy):
+            self.failures[product.ozon_url, route] = OzonNavigationTimeout("таймаут", status=None)
+        worker = self._walk((product,))
+        self.assertEqual((worker.loaded, worker.failed), (3, 0))
+        self.assertEqual([route for url, route in self.visited if url == product.ozon_url],
+                         [self.first_proxy, self.second_proxy, None])
+        self.visited.clear()
+        self._walk((product,))
+        self.assertEqual([route for url, route in self.visited if url == product.ozon_url], [None])
+
+    def test_ozon_navigation_timeout_on_all_routes_does_not_skip_next_product(self):
+        first, second = self.links
+        for route in (self.first_proxy, self.second_proxy, None):
+            self.failures[first.ozon_url, route] = OzonNavigationTimeout("таймаут", status=200)
+        worker = self._walk()
+
+        self.assertEqual((worker.loaded, worker.failed), (5, 1))
+        self.assertEqual([route for url, route in self.visited if url == first.ozon_url],
+                         [self.first_proxy, self.second_proxy, None])
+        self.assertEqual([route for url, route in self.visited if url == second.ozon_url],
+                         [self.first_proxy])
+
+    def test_ozon_navigation_timeout_switches_from_preferred_direct_to_proxy(self):
+        product = self.links[0]
+        self.pool.routes_for_walk(self.slots).remember("Ozon", 0)
+        self.failures[product.ozon_url, None] = OzonNavigationTimeout("таймаут", status=None)
+        worker = self._walk((product,))
+
+        self.assertEqual((worker.loaded, worker.failed), (3, 0))
+        self.assertEqual([route for url, route in self.visited if url == product.ozon_url],
+                         [None, self.first_proxy])
 
     def test_rate_limit_and_captcha_rotate_per_marketplace_and_remember_success(self):
         for attribute, error in (

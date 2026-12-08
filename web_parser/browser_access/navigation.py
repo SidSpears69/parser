@@ -49,6 +49,7 @@ class NavigationState:
 
     document_statuses: list[int] = field(default_factory=list)
     error: PlaywrightError | None = None
+    last_ozon_status: int | None = None
 
     @property
     def timed_out(self) -> bool:
@@ -77,6 +78,7 @@ class BrowserNavigation(BrowserSession):
         ozon = is_ozon_url(url)
         observe_status = ozon or (self._strict_access and self.proxy is not None)
         navigation_status: int | None = None
+        state.last_ozon_status = None
         worker_origin: str | None = None
         worker_recovery_attempted = False
 
@@ -89,6 +91,7 @@ class BrowserNavigation(BrowserSession):
                     if not ozon:
                         return
                     navigation_status = observed_response.status if is_ozon_url(observed_response.url) else None
+                    state.last_ozon_status = navigation_status
                     parts = urlsplit(observed_response.url)
                     worker_origin = (
                         f"{parts.scheme}://{parts.netloc}"

@@ -43,6 +43,14 @@ class BrowserCaptchaDenied(BrowserAccessDenied):
     """The page requires a CAPTCHA before granting access."""
 
 
+class OzonNavigationTimeout(BrowserFetchFailed):
+    """Ozon navigation timed out after the retry budget on a route."""
+
+    def __init__(self, message: str, *, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+
+
 class BrowserLoginRequired(BrowserAccessDenied):
     """The requested page redirected to a sign-in page."""
 

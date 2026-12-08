@@ -14,7 +14,8 @@ from PySide6.QtCore import QThread, QTimer, Signal, Slot
 from web_parser.browser_access import (
     BrowserAccessCancelled, BrowserAccessDenied, BrowserAccessError, BrowserCaptchaDenied,
     BrowserFetchFailed, BrowserLoginRequired, BrowserPageAccess, BrowserProxyAuthenticationRequired,
-    BrowserProxyConnectionFailed, BrowserSessionClosed, YandexCaptchaDenied, browser_profile_dir,
+    BrowserProxyConnectionFailed, BrowserSessionClosed, OzonNavigationTimeout, YandexCaptchaDenied,
+    browser_profile_dir,
 )
 from web_parser.browser_discovery import BrowserInstallation
 from web_parser.ftp_export import FTPExportCancelled, FTPExportError, FTPExportResult, export_run
@@ -333,7 +334,7 @@ class BrowserWalkThread(QThread):
                                     if candidates:
                                         self.route_changed.emit(product.product_id, marketplace, candidates[0])
                                     continue
-                                except YandexCaptchaDenied as error:
+                                except (YandexCaptchaDenied, OzonNavigationTimeout) as error:
                                     route_error = error
                                     candidates.popleft()
                                     if candidates:
@@ -350,7 +351,10 @@ class BrowserWalkThread(QThread):
                                         if candidates:
                                             self.route_changed.emit(product.product_id, marketplace, candidates[0])
                                         continue
-                                    if error.status in (401, 403, 498) or isinstance(error, BrowserLoginRequired):
+                                    if (
+                                        isinstance(error, BrowserLoginRequired) or error.status in (401, 498)
+                                        or (error.status == 403 and marketplace != "Ozon")
+                                    ):
                                         stopped_marketplaces.add(marketplace)
                                     raise
                                 break

@@ -11,7 +11,7 @@ from web_parser.browser_access.checks import (
 )
 from web_parser.browser_access.models import (
     BrowserAccessCancelled, BrowserAccessDenied, BrowserAccessError, BrowserCaptchaDenied, BrowserFetchFailed,
-    PageSnapshot, YandexCaptchaDenied,
+    OzonNavigationTimeout, PageSnapshot, YandexCaptchaDenied,
 )
 from web_parser.browser_access.navigation import NavigationState
 from web_parser.browser_access.wildberries import WildberriesBrowserSession
@@ -243,8 +243,6 @@ class BrowserPageAccess(WildberriesBrowserSession):
             except PlaywrightError as error:
                 self._check_browser_interruption(error)
                 last_problem = f"ошибка браузера: {self._safe_error(error)}"
-                if ozon_page and attempt == 1 and attempt < max_attempts and navigation.timed_out:
-                    self._check_http_proxy_after_navigation_failure(navigation)
         if last_captcha_error is not None:
             # Preserve any solver error while reporting the shared navigation budget.
             last_captcha_error.attempts = attempt
@@ -258,6 +256,8 @@ class BrowserPageAccess(WildberriesBrowserSession):
         message = f"Не удалось получить страницу {url}. Попыток: {max_attempts}; {last_problem}."
         if proxy_diagnostic:
             message += f" {proxy_diagnostic}"
+        if self._strict_access and ozon_page and navigation.timed_out:
+            raise OzonNavigationTimeout(message, status=navigation.last_ozon_status)
         raise BrowserFetchFailed(message)
 
     def check_yandex_captcha(self) -> bool:
