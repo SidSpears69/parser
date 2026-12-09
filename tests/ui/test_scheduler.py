@@ -180,24 +180,29 @@ class SchedulerTests(UiTestCase):
                 super().__init__(*_args, **_kwargs)
                 on_driver_started(interrupted.set)
 
-            @staticmethod
-            def fetch(_url, **_kwargs):
-                if interrupted.wait(3):
-                    raise BrowserSessionClosed("Драйвер остановлен")
-                raise AssertionError("Не сработала остановка зависшего обхода")
+        def stalled_parse(_access, **_kwargs):
+            if interrupted.wait(3):
+                raise BrowserSessionClosed("Драйвер остановлен")
+            raise AssertionError("Не сработала остановка зависшего обхода")
 
         with (
             patch("web_parser.ui.workers.WALK_INACTIVITY_SECONDS", 0.1),
             patch("web_parser.ui.workers.WALK_WATCHDOG_INTERVAL_MS", 10),
             patch("web_parser.ui.workers.BrowserPageAccess", StalledAccess),
+            patch("web_parser.ui.workers.parse_yandex_search", stalled_parse),
         ):
             page.scheduler.tick(due)
             self._wait_for_walk(page)
 
         self.assertTrue(interrupted.is_set())
         self.assertTrue(page.schedule_enabled.isChecked())
-        self.assertIn("Загрузка выдачи Ozon, товар 1473", page.log.editor.toPlainText())
+        self.assertIn(
+            "ID: 1473 | URL: https://market.example/search | "
+            "Обход не продвигается. Последний этап — Чтение карточек Яндекс Маркет, товар 1473.",
+            page.log.editor.toPlainText(),
+        )
         self.assertEqual(page.state_label.text(), "Ошибка")
+        self.assertIn("Обход остановлен по тайм-ауту", page.run_status.text())
         next_due = page.scheduler.next_analysis
         assert next_due is not None
         with patch("web_parser.ui.workers.BrowserPageAccess", RecordingAccess):

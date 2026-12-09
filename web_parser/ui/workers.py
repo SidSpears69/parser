@@ -53,7 +53,7 @@ class BrowserWalkThread(QThread):
     ftp_upload_started = Signal()
     browser_notice = Signal(str)
     browser_launch_notice = Signal(str)
-    walk_timed_out = Signal(str)
+    walk_timed_out = Signal(str, str, str)
 
     def __init__(
         self, site: str, installation: BrowserInstallation, links: tuple[ProductLinks, ...],
@@ -95,6 +95,7 @@ class BrowserWalkThread(QThread):
         self._stop_event = Event()
         self._progress_lock = Lock()
         self._progress_stage = "Запуск обхода"
+        self._progress_target = ("", "")
         self._progress_deadline = monotonic() + WALK_INACTIVITY_SECONDS
         self._interrupt_driver: Callable[[], None] | None = None
         self.timeout_error: str | None = None
@@ -115,10 +116,13 @@ class BrowserWalkThread(QThread):
     def stop(self) -> None:
         self._stop_event.set()
 
-    def _mark_progress(self, stage: str | None = None, *, wait_seconds: float = 0) -> None:
+    def _mark_progress(
+        self, stage: str | None = None, *, target: tuple[str, str] = ("", ""), wait_seconds: float = 0,
+    ) -> None:
         with self._progress_lock:
             if stage is not None:
                 self._progress_stage = stage
+                self._progress_target = target
             self._progress_deadline = monotonic() + wait_seconds + WALK_INACTIVITY_SECONDS
 
     def _set_driver_interrupt(self, interrupt: Callable[[], None]) -> None:
@@ -132,9 +136,10 @@ class BrowserWalkThread(QThread):
                 return
             message = f"Обход не продвигается. Последний этап — {self._progress_stage}. Запрошена остановка."
             self.timeout_error = message
+            product_id, url = self._progress_target
             self.stop()
             interrupt = self._interrupt_driver
-        self.walk_timed_out.emit(message)
+        self.walk_timed_out.emit(product_id, url, message)
         if interrupt is not None:
             interrupt()
 
@@ -289,21 +294,26 @@ class BrowserWalkThread(QThread):
                         try:
                             route_error: BrowserAccessError | None = None
                             reopened_page = False
+                            target = (product.product_id, url)
+                            item = f"{marketplace}, товар {product.product_id}"
                             while candidates:
                                 route = candidates[0]
                                 attempted_routes.append(route)
                                 try:
-                                    self._mark_progress(f"Загрузка выдачи {marketplace}, товар {product.product_id}")
+                                    self._mark_progress(f"Запуск браузера для {item}", target=target)
                                     page_access = open_browser(route)
                                     if marketplace == "Wildberries":
+                                        self._mark_progress(f"Загрузка выдачи {item}", target=target)
                                         parsed_products = load_wildberries(route, page_access, url)
                                         status = 200
                                     elif marketplace == "Яндекс Маркет":
                                         remaining_attempts = 3
                                         while True:
+                                            self._mark_progress(f"Загрузка выдачи {item}", target=target)
                                             snapshot = page_access.fetch(url, attempts=remaining_attempts)
                                             remaining_attempts -= snapshot.attempts
                                             status = snapshot.status
+                                            self._mark_progress(f"Чтение карточек {item}", target=target)
                                             try:
                                                 parsed_products = parse_yandex_search(
                                                     page_access, on_layout_change=report_layout_change,
@@ -315,7 +325,9 @@ class BrowserWalkThread(QThread):
                                             break
                                     else:
                                         for search_attempt in (1, 2):
+                                            self._mark_progress(f"Загрузка выдачи {item}", target=target)
                                             status = page_access.fetch(url).status
+                                            self._mark_progress(f"Чтение карточек {item}", target=target)
                                             try:
                                                 parsed_products = parse_ozon_search(
                                                     page_access, on_layout_change=report_layout_change,
@@ -384,7 +396,7 @@ class BrowserWalkThread(QThread):
 
                             self.proxy_routes.remember(marketplace, route)
                             preferred_routes[marketplace] = route
-                            self._mark_progress(f"Загрузка фото {marketplace}, товар {product.product_id}")
+                            self._mark_progress(f"Загрузка фото {item}", target=target)
                             batch = image_stores[route].save_products(
                                 self.site, product.product_id, marketplace, parsed_products, url,
                             )
@@ -435,7 +447,7 @@ class BrowserWalkThread(QThread):
                             )
                 for photo_route, retry_product_id, retry_marketplace, referer, original_batch in pending_image_retries:
                     stage = f"{retry_marketplace}, товар {retry_product_id}, повторная загрузка фото"
-                    self._mark_progress(stage)
+                    self._mark_progress(stage, target=(retry_product_id, referer))
                     layout_context = (retry_product_id, retry_marketplace, referer)
                     try:
                         completed_batch = image_stores[photo_route].retry_network_failures(

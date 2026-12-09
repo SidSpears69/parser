@@ -189,12 +189,12 @@ class SiteWalkPage(SiteLinksPage):
         if not self._shutting_down:
             self.run_status.setText(_soft_wrap(message))
 
-    @Slot(str)
-    def _walk_timed_out(self, message: str) -> None:
+    @Slot(str, str, str)
+    def _walk_timed_out(self, product_id: str, url: str, message: str) -> None:
         if not self._shutting_down:
             self.state_label.setText("Остановка по тайм-ауту")
             self.run_status.setText(message)
-            self.log.append_error("", "", message)
+            self.log.append_error(product_id, url, message)
             self._update_browser_controls()
 
     @Slot(str, str, int)
@@ -324,7 +324,7 @@ class SiteWalkPage(SiteLinksPage):
                 self.run_status.setText("Структура выдачи изменилась. Запуски и расписания отключены.")
             elif thread.timeout_error:
                 self.state_label.setText("Ошибка")
-                self.run_status.setText(thread.timeout_error)
+                self.run_status.setText("Обход остановлен по тайм-ауту. Последний этап указан в журнале.")
             elif thread.error:
                 self.state_label.setText("Ошибка")
                 self.run_status.setText(f"Не удалось выполнить обход: {thread.error}")
