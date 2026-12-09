@@ -240,12 +240,18 @@ class BrowserNavigation(BrowserSession):
             return f"Прокси не открыл контрольный HTTPS-туннель (HTTP {status})."
         return None
 
-    def _check_socks5_after_failed_navigation(self, page: Page, state: NavigationState) -> bool:
+    def _check_socks5_after_failed_navigation(
+        self, page: Page, state: NavigationState, *, include_generic: bool,
+    ) -> bool:
         """Check the same route independently of the marketplace."""
         if (
             state.document_statuses or state.error is None or not self._strict_access or self.proxy is None
             or urlsplit(self.proxy["server"]).scheme != "socks5"
-            or not _GENERIC_NAVIGATION_ERROR.match(str(state.error))
+        ):
+            return False
+        message = str(state.error)
+        if not (
+            _SOCKS_CONNECTION_ERROR.match(message) or (include_generic and _GENERIC_NAVIGATION_ERROR.match(message))
         ):
             return False
         self._check_cancelled()

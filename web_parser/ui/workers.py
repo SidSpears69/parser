@@ -388,7 +388,10 @@ class BrowserWalkThread(QThread):
                             batch = image_stores[route].save_products(
                                 self.site, product.product_id, marketplace, parsed_products, url,
                             )
-                            if any(failure.network_error for failure in batch.failed):
+                            if any(
+                                failure.network_error or (route and failure.can_retry_directly(marketplace))
+                                for failure in batch.failed
+                            ):
                                 self.saved_images[(product.product_id, marketplace)] = batch.saved
                                 pending_image_retries.append((route, product.product_id, marketplace, url, batch))
                             else:
@@ -434,13 +437,10 @@ class BrowserWalkThread(QThread):
                     stage = f"{retry_marketplace}, товар {retry_product_id}, повторная загрузка фото"
                     self._mark_progress(stage)
                     layout_context = (retry_product_id, retry_marketplace, referer)
-                    direct_provider = (
-                        get_direct_photo_request if photo_route and retry_marketplace == "Яндекс Маркет" else None
-                    )
                     try:
                         completed_batch = image_stores[photo_route].retry_network_failures(
                             self.site, retry_product_id, retry_marketplace, original_batch, referer,
-                            direct_request_provider=direct_provider,
+                            direct_request_provider=get_direct_photo_request if photo_route else None,
                         )
                     except ImageDownloadCancelled:
                         self.cancelled = True

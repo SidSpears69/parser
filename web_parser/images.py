@@ -56,10 +56,13 @@ class ImageRequestContextClosed(ImageDownloadError):
 class _ImageRequestFailed(ImageDownloadError):
     """The photo request exhausted its HTTP and network attempts."""
 
-    def __init__(self, message: str, *, network_error: bool, timed_out_without_response: bool) -> None:
+    def __init__(
+        self, message: str, *, network_error: bool, timed_out_without_response: bool, missing_cdn_file: bool,
+    ) -> None:
         super().__init__(message)
         self.network_error = network_error
         self.timed_out_without_response = timed_out_without_response
+        self.missing_cdn_file = missing_cdn_file
 
 
 class ProductWithImage(Protocol):
@@ -83,6 +86,13 @@ class ImageFailure:
     reason: str
     network_error: bool = False
     timed_out_without_response: bool = False
+    missing_cdn_file: bool = False
+
+    def can_retry_directly(self, marketplace: str) -> bool:
+        return (
+            (marketplace == "Яндекс Маркет" and self.timed_out_without_response)
+            or (marketplace == "Wildberries" and self.missing_cdn_file)
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -196,6 +206,7 @@ class ImageStore:
         network_error = False
         received_response = False
         timed_out = False
+        missing_attempts = 0
         for attempt in range(attempts):
             self._check_cancelled()
             network_error = False
@@ -209,11 +220,9 @@ class ImageStore:
                 _check_image_url(response.url, marketplace)
                 if not response.ok:
                     last_problem = f"Сервер фото вернул HTTP {response.status}."
-                    retryable = (
-                        response.status in (408, 429)
-                        or response.status >= 500
-                        or (marketplace == "Wildberries" and response.status == 404)
-                    )
+                    missing_on_cdn = marketplace == "Wildberries" and response.status == 404
+                    missing_attempts += int(missing_on_cdn)
+                    retryable = missing_on_cdn or response.status in (408, 429) or response.status >= 500
                     if not retryable:
                         break
                 else:
@@ -251,6 +260,7 @@ class ImageStore:
                 self._sleep(1)
         raise _ImageRequestFailed(
             last_problem, network_error=network_error, timed_out_without_response=timed_out and not received_response,
+            missing_cdn_file=missing_attempts > 0 and missing_attempts == attempts,
         )
 
     @staticmethod
@@ -287,14 +297,14 @@ class ImageStore:
         self, site: str, product_id: str, marketplace: str, batch: ImageBatch, referer: str,
         *, direct_request_provider: Callable[[], APIRequestContext] | None = None,
     ) -> ImageBatch:
-        """Retry timed-out public CDN downloads directly when a provider is available."""
+        """Retry network failures and missing CDN files on the applicable route."""
         saved = list(batch.saved)
         remaining: list[ImageFailure] = []
         for failure in batch.failed:
-            if not failure.network_error:
+            direct = direct_request_provider if failure.can_retry_directly(marketplace) else None
+            if direct is None and not failure.network_error:
                 remaining.append(failure)
                 continue
-            direct = direct_request_provider if failure.timed_out_without_response else None
             retried = self._save_images(
                 site, product_id, marketplace, ((failure.position, failure.source_url),), referer,
                 attempts=1, timeout_ms=_DEFERRED_RETRY_TIMEOUT_MS, allow_fallback=False, direct_request_provider=direct,
@@ -334,10 +344,14 @@ class ImageStore:
                 self._save(path, payload)
             except (ImageDownloadCancelled, ImageRequestContextClosed):
                 raise
+            except _ImageRequestFailed as error:
+                failed.append(ImageFailure(
+                    position, url, str(error), network_error=error.network_error,
+                    timed_out_without_response=error.timed_out_without_response,
+                    missing_cdn_file=error.missing_cdn_file,
+                ))
             except ImageDownloadError as error:
-                network_error = isinstance(error, _ImageRequestFailed) and error.network_error
-                timed_out = isinstance(error, _ImageRequestFailed) and error.timed_out_without_response
-                failed.append(ImageFailure(position, url, str(error), network_error, timed_out))
+                failed.append(ImageFailure(position, url, str(error)))
             else:
                 saved.append(SavedImage(
                     product_id, marketplace, position, url, path, len(payload),

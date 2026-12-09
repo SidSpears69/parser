@@ -155,25 +155,32 @@ class FTPPageTests(UiTestCase):
         )
         self._assert_ftp_skipped(upload)
 
-    def test_ftp_receives_photo_recovered_by_deferred_retry(self):
+    def test_ftp_receives_photos_recovered_by_deferred_retries(self):
         self.window.proxy_editor.slots[0][0].setText("http://proxy.example:8080")
-        marketplace = "Яндекс Маркет"
-        image_url = "https://avatars.mds.yandex.net/get-mpic/123/photo/orig"
-        incomplete = ImageBatch((), (ImageFailure(
-            1, image_url, "Сетевой сбой", network_error=True, timed_out_without_response=True,
+        wb_url = "https://basket-39.wbbasket.ru/vol1/part100/100000/images/big/1.webp"
+        yandex_url = "https://avatars.mds.yandex.net/get-mpic/123/photo/orig"
+        wb_batch = ImageBatch((), (ImageFailure(1, wb_url, "HTTP 404", missing_cdn_file=True),))
+        yandex_batch = ImageBatch((), (ImageFailure(
+            1, yandex_url, "Сетевой сбой", network_error=True, timed_out_without_response=True,
         ),))
-        photo = SavedImage("1473", marketplace, 1, image_url, Path("photo.jpg"), 10)
-        empty = ImageBatch((), ())
+        wb_photo = SavedImage("1473", "Wildberries", 1, wb_url, Path("photo.webp"), 10)
+        yandex_photo = SavedImage("1473", "Яндекс Маркет", 1, yandex_url, Path("photo.jpg"), 10)
         with patch("web_parser.ui.workers.ImageStore", autospec=ImageStore) as store_class:
             store = store_class.return_value
-            store.save_products.side_effect = (empty, empty, incomplete)
-            store.retry_network_failures.return_value = ImageBatch((photo,), ())
-            upload = self._walk(lambda *_args, **_kwargs: FTPExportResult("/exports/processed_products.json", 1, 1))
+            store.save_products.side_effect = (ImageBatch((), ()), wb_batch, yandex_batch)
+            store.retry_network_failures.side_effect = (
+                ImageBatch((wb_photo,), ()), ImageBatch((yandex_photo,), ()),
+            )
+            upload = self._walk(lambda *_args, **_kwargs: FTPExportResult("/exports/processed_products.json", 2, 1))
 
-        store.retry_network_failures.assert_called_once()
-        call = store.retry_network_failures.call_args
-        self.assertEqual(call.args, (SITES[0], "1473", marketplace, incomplete, "https://market.example/search"))
-        self.assertTrue(callable(call.kwargs["direct_request_provider"]))
+        calls = store.retry_network_failures.call_args_list
+        self.assertEqual([attempt.args for attempt in calls], [
+            (SITES[0], "1473", "Wildberries", wb_batch, "https://wb.example/search"),
+            (SITES[0], "1473", "Яндекс Маркет", yandex_batch, "https://market.example/search"),
+        ])
+        self.assertTrue(all(callable(attempt.kwargs["direct_request_provider"]) for attempt in calls))
         upload.assert_called_once()
-        self.assertEqual(upload.call_args.args[3][("1473", marketplace)], (photo,))
+        self.assertEqual(upload.call_args.args[3][("1473", "Wildberries")], (wb_photo,))
+        self.assertEqual(upload.call_args.args[3][("1473", "Яндекс Маркет")], (yandex_photo,))
         self.assertNotIn("Сетевой сбой", self.page.log.editor.toPlainText())
+        self.assertNotIn("HTTP 404", self.page.log.editor.toPlainText())

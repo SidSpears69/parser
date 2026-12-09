@@ -452,6 +452,26 @@ class BrowserNavigationTests(BrowserAccessTestCase):
         probe.assert_called_once_with(("proxy.example", 1080), authenticated=False, timeout=2)
         self.page.goto.assert_called_once()
 
+    def test_yandex_checks_socks5_tunnel_when_greeting_succeeds_but_navigation_fails(self):
+        proxy = {"server": "socks5://proxy.example:1080"}
+        self.page.goto.side_effect = PlaywrightError(f": net::ERR_SOCKS_CONNECTION_FAILED at {YANDEX_URL}")
+        for error, expected in ((None, BrowserFetchFailed), (
+            PlaywrightError("Socks5 proxy rejected connection"), BrowserProxyConnectionFailed,
+        )):
+            self.page.goto.reset_mock()
+            self.page.request.head.reset_mock()
+            self.page.request.head.side_effect = error
+            with (
+                self.subTest(expected=expected),
+                patch("web_parser.browser_access.navigation.responds_to_socks5_greeting", return_value=True),
+                self.access(proxy=proxy, strict_access=True) as access,
+            ):
+                with self.assertRaises(expected) as caught:
+                    access.fetch(YANDEX_URL)
+            self.assertIs(type(caught.exception), expected)
+            self.assertEqual(self.page.goto.call_count, 3)
+            self.page.request.head.assert_called_once_with("https://example.com/", timeout=5_000, max_redirects=0)
+
     def test_socks5_connection_error_checks_for_upstream_greeting(self):
         self.page.goto.side_effect = PlaywrightError(
             f"Page.goto: net::ERR_SOCKS_CONNECTION_FAILED at {OZON_URL}",

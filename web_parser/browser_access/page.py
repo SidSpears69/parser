@@ -251,7 +251,7 @@ class BrowserPageAccess(WildberriesBrowserSession):
             )
             raise last_captcha_error
         proxy_diagnostic = self._check_http_proxy_after_navigation_failure(navigation)
-        if ozon_page and self._check_socks5_after_failed_navigation(page, navigation):
+        if self._check_socks5_after_failed_navigation(page, navigation, include_generic=ozon_page):
             last_problem += ". Контрольный HTTPS-запрос через SOCKS5 выполнен"
         message = f"Не удалось получить страницу {url}. Попыток: {max_attempts}; {last_problem}."
         if proxy_diagnostic:

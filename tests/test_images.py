@@ -217,6 +217,32 @@ class ImageStoreTests(unittest.TestCase):
         )
         self.assertEqual(completed.failed, (batch.failed[2],))
 
+    def test_deferred_wildberries_retry_recovers_photo_missing_on_proxy_route(self):
+        forbidden_url = WB_IMAGE + "?photo=2"
+        limited_url = WB_IMAGE + "?photo=3"
+        referer = "https://www.wildberries.ru/catalog/0/search.aspx?search=rope"
+        self.request.get.side_effect = [
+            *[response(WB_IMAGE, b"", status=404) for _ in range(3)],
+            response(forbidden_url, b"", status=403),
+            response(limited_url, b"", status=429),
+            *[response(limited_url, b"", status=404) for _ in range(2)],
+        ]
+        direct = Mock()
+        direct.get.return_value = response(WB_IMAGE, WEBP, content_type="image/webp")
+        batch = self.store.save_products(
+            "sail-master.ru", "1474", "Wildberries",
+            [Product(WB_IMAGE), Product(forbidden_url), Product(limited_url)], referer,
+        )
+
+        completed = self.store.retry_network_failures(
+            "sail-master.ru", "1474", "Wildberries", batch, referer, direct_request_provider=lambda: direct,
+        )
+
+        direct.get.assert_called_once_with(WB_IMAGE, headers={"Accept": "image/*"}, timeout=45_000, max_redirects=0)
+        self.assertEqual(self.request.get.call_count, 7)
+        self.assertEqual(completed.saved[0].path.read_bytes(), WEBP)
+        self.assertEqual(completed.failed, batch.failed[1:])
+
     def test_closed_request_context_stops_batch_without_retries_or_fallback(self):
         fallback = Mock()
         sleep = Mock()
