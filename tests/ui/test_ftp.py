@@ -135,14 +135,24 @@ class FTPPageTests(UiTestCase):
                 self.assertIn("Обновлено: 1 ID. Сохранено прежних: 1", self.page.ftp_status.text())
 
     def test_missing_photo_keeps_previous_publication_after_successful_pages(self):
-        incomplete = ImageBatch((), (ImageFailure(1, "https://images.example/product.jpg", "Сбой загрузки"),))
-        with patch(
-            "web_parser.ui.workers.ImageStore.save_products",
-            side_effect=(incomplete, ImageBatch((), ()), ImageBatch((), ())),
-        ):
+        self.window.proxy_editor.slots[0][0].setText("http://proxy.example:8080")
+        incomplete = ImageBatch((), (ImageFailure(
+            1, "https://avatars.mds.yandex.net/get-mpic/123/photo/orig",
+            "Превышено время ожидания.", network_error=True,
+        ),))
+        empty = ImageBatch((), ())
+        with patch("web_parser.ui.workers.ImageStore", autospec=ImageStore) as store_class:
+            store = store_class.return_value
+            store.save_products.side_effect = (empty, empty, incomplete)
+            store.retry_network_failures.return_value = incomplete
             upload = self._walk()
+        store.retry_network_failures.assert_called_once()
         self.assertIn("Загружено: 3; ошибок: 0", self.page.run_status.text())
         self.assertIn("ошибок фото: 1", self.page.run_status.text())
+        self.assertIn(
+            "Яндекс Маркет: Фото №1: Маршрут: прокси №1 (HTTP). Превышено время ожидания.",
+            self.page.log.editor.toPlainText(),
+        )
         self._assert_ftp_skipped(upload)
 
     def test_ftp_receives_photo_recovered_by_deferred_retry(self):

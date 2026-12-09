@@ -164,7 +164,7 @@ class ImageStoreTests(unittest.TestCase):
         forbidden_photo = YANDEX_IMAGE + "?photo=3"
         referer = "https://market.yandex.ru/search?text=rope"
         self.request.get.side_effect = [
-            *[PlaywrightError("Socks5 proxy rejected connection") for _ in range(3)],
+            *[PlaywrightError("Timeout 20000ms exceeded") for _ in range(3)],
             response(other_photo, JPEG), response(forbidden_photo, b"", status=403),
             response(YANDEX_IMAGE, AVIF),
         ]
@@ -172,13 +172,15 @@ class ImageStoreTests(unittest.TestCase):
             "sail-master.ru", "1476", "Яндекс Маркет",
             [Product(YANDEX_IMAGE), Product(other_photo), Product(forbidden_photo)], referer,
         )
-        self.assertIn("SOCKS5-прокси отклонил соединение", batch.failed[0].reason)
+        self.assertIn("превышено время ожидания", batch.failed[0].reason)
         self.assertEqual(self.request.get.call_count, 5)
+        self.assertTrue(all(call.kwargs["timeout"] == 20_000 for call in self.request.get.call_args_list))
 
         completed = self.store.retry_network_failures("sail-master.ru", "1476", "Яндекс Маркет", batch, referer)
 
         self.assertEqual(self.request.get.call_count, 6)
         self.assertEqual(self.request.get.call_args.args[0], YANDEX_IMAGE)
+        self.assertEqual(self.request.get.call_args.kwargs["timeout"], 45_000)
         self.assertEqual(
             [(image.position, image.path.read_bytes()) for image in completed.saved], [(1, AVIF), (2, JPEG)],
         )

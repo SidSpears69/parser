@@ -23,6 +23,7 @@ from web_parser.paths import ARTIFACT_ROOT
 DEFAULT_IMAGE_ROOT = ARTIFACT_ROOT
 _MAX_IMAGE_BYTES = 30 * 1024 * 1024
 _REQUEST_TIMEOUT_MS = 20_000
+_DEFERRED_RETRY_TIMEOUT_MS = 45_000
 _ATTEMPTS = 3
 _REFERER_SAFE = ":/?#[]@!$&'()*+,;=%-._~"
 _MARKETPLACES = {
@@ -150,17 +151,20 @@ class ImageStore:
             raise ImageDownloadCancelled("Загрузка фотографий остановлена.")
 
     def _download(
-        self, url: str, marketplace: str, referer: str, *, attempts: int, allow_fallback: bool,
+        self, url: str, marketplace: str, referer: str, *, attempts: int, timeout_ms: int, allow_fallback: bool,
     ) -> tuple[bytes, str]:
         _check_image_url(url, marketplace)
         try:
-            return self._download_from(self._request_provider, url, marketplace, referer, attempts=attempts)
+            return self._download_from(
+                self._request_provider, url, marketplace, referer, attempts=attempts, timeout_ms=timeout_ms,
+            )
         except _ImageRequestFailed as primary_error:
             if not allow_fallback or self._fallback_request_provider is None:
                 raise
             try:
                 return self._download_from(
-                    self._fallback_request_provider, url, marketplace, referer, attempts=attempts,
+                    self._fallback_request_provider, url, marketplace, referer,
+                    attempts=attempts, timeout_ms=timeout_ms,
                 )
             except ImageDownloadCancelled:
                 raise
@@ -172,7 +176,7 @@ class ImageStore:
 
     def _download_from(
         self, request_provider: Callable[[], APIRequestContext],
-        url: str, marketplace: str, referer: str, *, attempts: int,
+        url: str, marketplace: str, referer: str, *, attempts: int, timeout_ms: int,
     ) -> tuple[bytes, str]:
         last_problem = "Не удалось загрузить фото."
         network_error = False
@@ -183,7 +187,7 @@ class ImageStore:
             try:
                 response = request_provider().get(
                     url, headers={"Accept": "image/*", "Referer": quote(referer, safe=_REFERER_SAFE)},
-                    timeout=_REQUEST_TIMEOUT_MS, max_redirects=3,
+                    timeout=timeout_ms, max_redirects=3,
                 )
                 _check_image_url(response.url, marketplace)
                 if not response.ok:
@@ -259,7 +263,10 @@ class ImageStore:
     ) -> ImageBatch:
         """Give failed network requests one more chance on this route."""
         photos = ((failure.position, failure.source_url) for failure in batch.failed if failure.network_error)
-        retried = self._save_images(site, product_id, marketplace, photos, referer, attempts=1, allow_fallback=False)
+        retried = self._save_images(
+            site, product_id, marketplace, photos, referer,
+            attempts=1, timeout_ms=_DEFERRED_RETRY_TIMEOUT_MS, allow_fallback=False,
+        )
         remaining = (failure for failure in batch.failed if not failure.network_error)
         return ImageBatch(
             tuple(sorted((*batch.saved, *retried.saved), key=lambda image: image.position)),
@@ -268,7 +275,7 @@ class ImageStore:
 
     def _save_images(
         self, site: str, product_id: str, marketplace: str, photos: Iterable[tuple[int, str]],
-        referer: str, *, attempts: int, allow_fallback: bool = True,
+        referer: str, *, attempts: int, timeout_ms: int = _REQUEST_TIMEOUT_MS, allow_fallback: bool = True,
     ) -> ImageBatch:
         if site not in SITES or marketplace not in _MARKETPLACES or not product_id:
             raise ValueError("Неизвестный сайт, маркетплейс или ID товара.")
@@ -279,7 +286,7 @@ class ImageStore:
             self._check_cancelled()
             try:
                 payload, extension = self._download(
-                    url, marketplace, referer, attempts=attempts, allow_fallback=allow_fallback,
+                    url, marketplace, referer, attempts=attempts, timeout_ms=timeout_ms, allow_fallback=allow_fallback,
                 )
                 path = folder / f"{position}{extension}"
                 self._check_cancelled()

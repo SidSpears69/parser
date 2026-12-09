@@ -142,7 +142,7 @@ class BrowserWalkThread(QThread):
         self._stop_event.wait(seconds)
         self._mark_progress()
 
-    def _failure_message(self, error: Exception, attempted_routes: list[int]) -> str:
+    def _failure_message(self, error: Exception | str, attempted_routes: list[int]) -> str:
         message = str(error) or type(error).__name__
         if not attempted_routes:
             return message
@@ -382,7 +382,7 @@ class BrowserWalkThread(QThread):
                                 self.saved_images[(product.product_id, marketplace)] = batch.saved
                                 pending_image_retries.append((route, product.product_id, marketplace, url, batch))
                             else:
-                                self._record_images(product.product_id, marketplace, batch)
+                                self._record_images(product.product_id, marketplace, batch, route=route)
                         except (BrowserAccessCancelled, ImageDownloadCancelled):
                             self.cancelled = True
                             return
@@ -434,7 +434,7 @@ class BrowserWalkThread(QThread):
                     except ImageRequestContextClosed as error:
                         reason = self._failure_message(error, [photo_route])
                         raise BrowserAccessError(f"{stage}. {reason}") from error
-                    self._record_images(retry_product_id, retry_marketplace, completed_batch)
+                    self._record_images(retry_product_id, retry_marketplace, completed_batch, route=photo_route)
                 stage = "Закрытие браузеров"
                 self._mark_progress(stage)
             stage = "Выгрузка на FTP"
@@ -459,15 +459,16 @@ class BrowserWalkThread(QThread):
                 stage = f"{marketplace_name}, товар {product_id}"
             self.error = f"{stage}. {reason}"
 
-    def _record_images(self, product_id: str, marketplace: str, batch: ImageBatch) -> None:
+    def _record_images(self, product_id: str, marketplace: str, batch: ImageBatch, *, route: int) -> None:
         key = (product_id, marketplace)
         self.saved_images[key] = batch.saved
         if not batch.failed:
             self._completed_pages.add(key)
         for failure in batch.failed:
             self.image_failures += 1
+            reason = self._failure_message(failure.reason, [route]) if failure.network_error else failure.reason
             self.image_failed.emit(
-                product_id, marketplace, failure.source_url, f"Фото №{failure.position}: {failure.reason}",
+                product_id, marketplace, failure.source_url, f"Фото №{failure.position}: {reason}",
             )
 
     def _upload_results(self, total: int) -> None:
