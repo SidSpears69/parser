@@ -24,16 +24,13 @@ _CARD_SELECTORS = (
 )
 _EMPTY_CHECK = """() => /ничего не найдено|товары не найдены|ничего не нашлось/i
     .test(document.body?.innerText || '')"""
-_CARD_SELECTION = r"""
+_CARD_SELECTION = """
     function selectCards(selectors) {
-        const excluded = [...document.querySelectorAll('[data-auto="scrollbox"]')].filter(block => {
-            const heading = block.querySelector('[data-zone-name="blockTitle"], header h2, header [role="heading"]');
-            const text = (heading?.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
-            return text === 'товары с высоким рейтингом';
-        });
+        const organic = '[data-auto="searchOrganic"]';
+        const carousel = '[data-auto="scrollbox"], [aria-roledescription="carousel" i]';
         for (const [selected, selector] of selectors.entries()) {
             const cards = [...document.querySelectorAll(selector)]
-                .filter(card => !excluded.some(block => block.contains(card)));
+                .filter(card => card.closest(organic) && !card.closest(carousel));
             if (cards.length > 0) return {selected, cards};
         }
         return {selected: -1, cards: []};

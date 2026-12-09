@@ -13,7 +13,7 @@ from web_parser.yandex_market import parse_yandex_search
 
 
 class LayoutFallbackTests(unittest.TestCase):
-    def test_yandex_takes_first_six_products_after_high_rating_scrollbox(self) -> None:
+    def test_yandex_takes_cards_only_from_the_organic_results(self) -> None:
         def product_card(number: int, card_attributes: str) -> str:
             return f"""
                 <article {card_attributes} data-zone-data='{{"price": 1200}}'>
@@ -25,12 +25,16 @@ class LayoutFallbackTests(unittest.TestCase):
             """
 
         primary = 'data-zone-name="productSnippet"'
-        scrollbox = """
-            <div data-auto="scrollbox">
-                <header><div data-zone-name="blockTitle"><span>Товары с высоким рейтингом</span></div></header>
-                {cards}
-            </div>
-        """.format(cards="".join(product_card(number, primary) for number in range(90, 93)))
+        promo_cards = "".join(product_card(number, primary) for number in range(90, 93))
+        top_blocks = f"""
+            <section><h2>Товары в рассрочку</h2>{promo_cards}</section>
+            <div data-auto="scrollbox"><h2>Товары с высоким рейтингом</h2>{promo_cards}</div>
+            <section>{promo_cards}</section>
+        """
+        organic_carousels = f"""
+            <div data-auto="scrollbox">{promo_cards}</div>
+            <section aria-roledescription="carousel"><h2>Новая подборка</h2>{promo_cards}</section>
+        """
         expected = [f"Товар {number}" for number in range(1, 7)]
 
         with sync_playwright() as playwright:
@@ -38,22 +42,32 @@ class LayoutFallbackTests(unittest.TestCase):
             try:
                 page = browser.new_page()
                 access = Mock(spec=BrowserPageAccess, page=page)
-                for attributes in (primary, 'data-auto="snippet"'):
+                for attributes in (primary, 'data-auto="snippet"', 'class="result-card"'):
                     with self.subTest(attributes=attributes):
                         results = "".join(product_card(number, attributes) for number in range(1, 9))
-                        page.set_content(f"<main>{scrollbox}</main>")
+                        page.set_content(f"""
+                            <main>
+                                {top_blocks}
+                                <div data-auto="searchOrganic">{organic_carousels}</div>
+                            </main>
+                        """)
                         page.evaluate(
                             """html => {
-                                setTimeout(() => document.querySelector('main').insertAdjacentHTML('beforeend', html),
-                                    150);
+                                const results = document.querySelector('[data-auto="searchOrganic"]');
+                                setTimeout(() => results.insertAdjacentHTML('beforeend', html), 150);
                             }""",
                             results,
                         )
                         self.assertEqual([product.name for product in parse_yandex_search(access)], expected)
 
-                regular_cards = "".join(product_card(number, primary) for number in range(1, 9))
-                page.set_content(f"<main>{regular_cards}</main>")
-                self.assertEqual([product.name for product in parse_yandex_search(access)], expected)
+                regular_cards = "".join(product_card(number, primary) for number in range(1, 4))
+                page.set_content(f"""
+                    <main>
+                        <div data-auto="searchOrganic">{regular_cards}</div>
+                        <aside>{promo_cards}</aside>
+                    </main>
+                """)
+                self.assertEqual([product.name for product in parse_yandex_search(access)], expected[:3])
             finally:
                 browser.close()
 
@@ -86,7 +100,10 @@ class LayoutFallbackTests(unittest.TestCase):
                 ):
                     with self.subTest(details=details, visible=visible):
                         html = markup.replace("CARD_DATA", json.dumps(details))
-                        page.set_content(html.replace("CURRENT_PRICE", visible), wait_until="domcontentloaded")
+                        card = html.replace("CURRENT_PRICE", visible)
+                        page.set_content(
+                            f'<main data-auto="searchOrganic">{card}</main>', wait_until="domcontentloaded",
+                        )
                         notices: list[str] = []
                         products = parse_yandex_search(access, on_layout_change=notices.append)
                         self.assertEqual(products[0].price, Decimal("1200"))
@@ -136,13 +153,15 @@ class LayoutFallbackTests(unittest.TestCase):
                 self.assertEqual(notices, [])
 
                 page.set_content("""
-                    <article data-auto="snippet">
-                        <a href="/product--shnur/123">
-                            <h3>Шнур яхтенный</h3>
-                            <img src="https://avatars.mds.yandex.net/get-mpic/123/1/orig">
-                        </a>
-                        <span data-auto="snippet-price-current">900 ₽</span>
-                    </article>
+                    <main data-auto="searchOrganic">
+                        <article data-auto="snippet">
+                            <a href="/product--shnur/123">
+                                <h3>Шнур яхтенный</h3>
+                                <img src="https://avatars.mds.yandex.net/get-mpic/123/1/orig">
+                            </a>
+                            <span data-auto="snippet-price-current">900 ₽</span>
+                        </article>
+                    </main>
                 """)
                 notices.clear()
                 yandex = parse_yandex_search(access, on_layout_change=notices.append)
