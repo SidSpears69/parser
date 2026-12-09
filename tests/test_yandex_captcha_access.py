@@ -75,7 +75,10 @@ class YandexCaptchaAccessTests(unittest.TestCase):
     @patch("web_parser.browser_access.page.solve_yandex_captcha")
     def test_no_key_preserves_navigation_retries(self, solver):
         self.access._captcha_api_key = ""
-        self.page.evaluate.side_effect = [True, False, False, "results"]
+        self.page.evaluate.side_effect = [True, False, False]
+        self.page.wait_for_function.return_value.json_value.return_value = {
+            "state": "results", "html": self.page.content.return_value,
+        }
         result = self.access.fetch(URL)
         self.assertEqual((result.status, result.attempts), (200, 2))
         self.assertEqual(self.page.goto.call_count, 2)

@@ -177,6 +177,14 @@ class BrowserWalkThread(QThread):
                     reported_layouts.add(signature)
                     self.layout_notice.emit(*layout_context, layout_message)
 
+        def report_load_stage(detail: str) -> None:
+            if layout_context is not None:
+                current_id, current_marketplace, current_url = layout_context
+                self._mark_progress(
+                    f"Загрузка выдачи {current_marketplace}, товар {current_id} — {detail}",
+                    target=(current_id, current_url),
+                )
+
         try:
             with ExitStack() as resources:
                 browsers: dict[int, BrowserPageAccess] = {}
@@ -221,6 +229,7 @@ class BrowserWalkThread(QThread):
                             playwright=getattr(first, "playwright", None), strict_access=True,
                             captcha_api_key=self._captcha_api_key,
                             on_interruption=report_interruption, on_driver_started=self._set_driver_interrupt,
+                            on_load_stage=report_load_stage,
                         ))
                         browsers[route] = access
                         image_stores[route] = ImageStore(

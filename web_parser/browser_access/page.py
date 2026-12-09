@@ -3,7 +3,7 @@
 from contextlib import suppress
 from urllib.parse import parse_qs, urldefrag, urlsplit
 
-from playwright.sync_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
+from playwright.sync_api import Error as PlaywrightError, Page, TimeoutError as PlaywrightTimeoutError
 
 from web_parser.browser_access.checks import (
     check_yandex_after_failed_navigation, is_ozon_url, is_wildberries_url, is_yandex_market_url,
@@ -32,12 +32,29 @@ _YANDEX_SEARCH_STATE = """() => {
             && text.includes('Попробуйте обновить или зайдите позже')) return 'site_error';
     return null;
 }"""
+_YANDEX_SEARCH_DOCUMENT = "() => { const state = (" + _YANDEX_SEARCH_STATE + """)();
+    if (state === 'site_error') return {state, html: ''};
+    const root = document.documentElement;
+    if (!root) return null;
+    const doctype = document.doctype ? new XMLSerializer().serializeToString(document.doctype) : '';
+    return {state, html: doctype + root.outerHTML};
+}"""
 
 
 class BrowserPageAccess(WildberriesBrowserSession):
     """Load HTML and product responses in the current browser session."""
 
     _last_yandex_url: str | None = None
+
+    @staticmethod
+    def _read_yandex_document(page: Page) -> tuple[str | None, str]:
+        document_handle = page.wait_for_function(_YANDEX_SEARCH_DOCUMENT, timeout=_CONTENT_TIMEOUT_MS)
+        try:
+            document = document_handle.json_value()
+            return document["state"], document["html"]
+        finally:
+            with suppress(PlaywrightError):
+                document_handle.dispose()
 
     def _yandex_results_ready(self, requested_url: str) -> bool:
         """Check that the current tab contains the requested search after a challenge."""
@@ -78,6 +95,7 @@ class BrowserPageAccess(WildberriesBrowserSession):
             attempt += 1
             self._begin_navigation()
             try:
+                self._report_load_stage(f"переход к странице, попытка {attempt} из {max_attempts}")
                 previous_url = page.url if yandex_market else ""
                 try:
                     response = self._navigate(
@@ -87,14 +105,17 @@ class BrowserPageAccess(WildberriesBrowserSession):
                 except PlaywrightError:
                     self._check_cancelled()
                     if yandex_market:
+                        self._report_load_stage("проверка страницы после сбоя навигации")
                         check_yandex_after_failed_navigation(page, previous_url)
                     raise
                 self._check_cancelled()
                 if response is None:
                     if yandex_market:
+                        self._report_load_stage("проверка страницы без HTTP-ответа")
                         check_yandex_after_failed_navigation(page, previous_url)
                     last_problem = "пустой ответ браузера"
                     continue
+                self._report_load_stage("проверка доступа")
                 if yandex_market:
                     raise_if_yandex_captcha(page, response.status)
                 self._check_access_response(page, response.status)
@@ -110,6 +131,7 @@ class BrowserPageAccess(WildberriesBrowserSession):
                         continue
                     raise BrowserAccessError(f"Сервер вернул {last_problem}.")
                 try:
+                    self._report_load_stage("ожидание содержимого страницы")
                     if ozon_challenge:
                         # The initial 403 can be a browser check that later
                         # renders the requested search results in the same tab.
@@ -162,6 +184,7 @@ class BrowserPageAccess(WildberriesBrowserSession):
                         )
                 except PlaywrightTimeoutError:
                     self._check_cancelled()
+                    self._report_load_stage("проверка страницы после тайм-аута загрузки")
                     if yandex_market:
                         raise_if_yandex_captcha(page, response.status)
                     self._check_access_response(page, response.status)
@@ -180,15 +203,25 @@ class BrowserPageAccess(WildberriesBrowserSession):
                     )
                     continue
                 self._check_cancelled()
+                self._report_load_stage("проверка доступа после загрузки")
                 if yandex_market:
                     raise_if_yandex_captcha(page, response.status)
                 self._check_access_response(page, response.status)
                 if self._strict_access and not yandex_market:
                     raise_if_captcha(page, response.status)
-                if yandex_search and page.evaluate(_YANDEX_SEARCH_STATE) == "site_error":
-                    last_problem = "Яндекс Маркет показал страницу «Что-то не сработало»"
-                    continue
-                html = page.content()
+                self._report_load_stage("чтение HTML страницы")
+                if yandex_search:
+                    try:
+                        search_state, html = self._read_yandex_document(page)
+                    except PlaywrightTimeoutError:
+                        self._check_cancelled()
+                        last_problem = f"браузер не вернул HTML выдачи за {_CONTENT_TIMEOUT_MS // 1000} секунд"
+                        continue
+                    if search_state == "site_error":
+                        last_problem = "Яндекс Маркет показал страницу «Что-то не сработало»"
+                        continue
+                else:
+                    html = page.content()
                 self._check_cancelled()
                 if not html.strip():
                     last_problem = "пустой HTML"
@@ -198,6 +231,7 @@ class BrowserPageAccess(WildberriesBrowserSession):
                 return PageSnapshot(url, page.url, response.status, html, attempt)
             except YandexCaptchaDenied as error:
                 if captcha_solved is None:
+                    self._report_load_stage("обработка страницы проверки доступа")
                     # The site may navigate by itself while the challenge is
                     # being solved. Record the actual document response.
                     challenge_url = urldefrag(page.url).url
@@ -250,6 +284,7 @@ class BrowserPageAccess(WildberriesBrowserSession):
                 f"{last_captcha_error} Попыток: {attempt}. Страница недоступна.",
             )
             raise last_captcha_error
+        self._report_load_stage("проверка соединения через прокси")
         proxy_diagnostic = self._check_http_proxy_after_navigation_failure(navigation)
         if self._check_socks5_after_failed_navigation(page, navigation, include_generic=ozon_page):
             last_problem += ". Контрольный HTTPS-запрос через SOCKS5 выполнен"

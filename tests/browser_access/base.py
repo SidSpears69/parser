@@ -38,6 +38,9 @@ class BrowserAccessTestCase(unittest.TestCase):
         self.page.url = URL
         self.page.content.return_value = "<html><body>Товар</body></html>"
         self.page.evaluate.return_value = False
+        self.page.wait_for_function.return_value.json_value.return_value = {
+            "state": "results", "html": self.page.content.return_value,
+        }
 
     def access(self, attempts: int = 3, **options) -> BrowserPageAccess:
         return BrowserPageAccess(CHROME, 2, attempts=attempts, sleep=self.sleep, **options)

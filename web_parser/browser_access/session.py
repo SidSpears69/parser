@@ -97,6 +97,7 @@ class BrowserSession:
         strict_access: bool = False,
         on_interruption: Callable[[str], None] | None = None,
         on_driver_started: Callable[[Callable[[], None]], None] | None = None,
+        on_load_stage: Callable[[str], None] | None = None,
         captcha_api_key: str | None = None,
     ) -> None:
         if not 0 <= pause_seconds <= 3600:
@@ -112,6 +113,7 @@ class BrowserSession:
         self._captcha_api_key = captcha_api_key
         self._on_interruption = on_interruption
         self._on_driver_started = on_driver_started
+        self._on_load_stage = on_load_stage
         self._interruption_reported = False
         self._tab_interrupted = False
         self._context_closed = False
@@ -389,6 +391,10 @@ class BrowserSession:
     def _check_cancelled(self) -> None:
         if self._cancel_requested():
             raise BrowserAccessCancelled("Обход страниц остановлен пользователем.")
+
+    def _report_load_stage(self, detail: str) -> None:
+        if self._on_load_stage is not None:
+            self._on_load_stage(detail)
 
     def _safe_error(self, error: Exception) -> str:
         message = str(error)

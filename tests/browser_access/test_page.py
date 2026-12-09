@@ -77,7 +77,7 @@ class BrowserPageTests(BrowserAccessTestCase):
 
     def test_yandex_captcha_can_clear_before_the_final_attempt(self):
         self.page.url = YANDEX_URL
-        self.page.evaluate.side_effect = [True, False, False, "results"]
+        self.page.evaluate.side_effect = [True, False, False]
         with self.access() as access:
             result = access.fetch(YANDEX_URL)
         self.assertEqual((result.status, result.attempts), (200, 2))
@@ -153,36 +153,56 @@ class BrowserPageTests(BrowserAccessTestCase):
 
     def test_yandex_search_requires_results_before_success(self):
         self.page.url = YANDEX_URL
-        self.page.evaluate.side_effect = [False, False, "results"]
         with self.access() as access:
             result = access.fetch(YANDEX_URL)
         self.assertEqual(result.status, 200)
         self.page.goto.assert_called_once_with(
             YANDEX_URL, wait_until="domcontentloaded", timeout=30_000,
         )
-        self.assertIn("searchOrganic", self.page.wait_for_function.call_args.args[0])
-        self.assertEqual(self.page.wait_for_function.call_args.kwargs["timeout"], 10_000)
+        wait_for_results, read_document = self.page.wait_for_function.call_args_list
+        self.assertIn("searchOrganic", wait_for_results.args[0])
+        self.assertEqual(wait_for_results.kwargs["timeout"], 10_000)
+        self.assertEqual(read_document.kwargs["timeout"], 5_000)
         self.page.wait_for_timeout.assert_called_once_with(750)
-        self.assertEqual(self.page.evaluate.call_count, 3)
+        self.assertEqual(self.page.evaluate.call_count, 2)
+        self.assertEqual(result.html, self.page.content.return_value)
+        self.page.content.assert_not_called()
+
+    def test_yandex_document_read_timeout_retries_with_a_specific_error(self):
+        self.page.url = YANDEX_URL
+        self.page.wait_for_function.side_effect = [
+            self.page.wait_for_function.return_value, PlaywrightTimeoutError("DOM timed out"),
+        ] * 3
+        stages: list[str] = []
+        with self.access(on_load_stage=stages.append) as access:
+            with self.assertRaisesRegex(BrowserFetchFailed, "браузер не вернул HTML выдачи за 5 секунд"):
+                access.fetch(YANDEX_URL)
+
+        self.assertEqual(self.page.goto.call_count, 3)
+        self.assertEqual(stages.count("чтение HTML страницы"), 3)
+        self.page.content.assert_not_called()
 
     def test_yandex_site_error_retries_with_explicit_reason(self):
         self.page.url = YANDEX_URL
-        self.page.evaluate.side_effect = [False, False, "site_error"] * 3
+        document = self.page.wait_for_function.return_value
+        document.json_value.return_value = {"state": "site_error", "html": ""}
         with self.access() as access:
             with self.assertRaisesRegex(
                 BrowserAccessError, "Яндекс Маркет показал страницу «Что-то не сработало»",
             ):
                 access.fetch(YANDEX_URL)
         self.assertEqual(self.page.goto.call_count, 3)
-        self.assertEqual(self.page.wait_for_function.call_count, 3)
+        self.assertEqual(self.page.wait_for_function.call_count, 6)
         self.assertIn("Что-то не сработало", self.page.wait_for_function.call_args.args[0])
         self.assertEqual(self.sleep.call_count, 2)
         self.page.content.assert_not_called()
 
     def test_yandex_site_error_can_clear_on_retry(self):
         self.page.url = YANDEX_URL
-        self.page.evaluate.side_effect = [
-            False, False, "site_error", False, False, "results",
+        document = self.page.wait_for_function.return_value
+        document.json_value.side_effect = [
+            {"state": "site_error", "html": ""},
+            {"state": "results", "html": self.page.content.return_value},
         ]
         with self.access() as access:
             result = access.fetch(YANDEX_URL)
