@@ -9,6 +9,7 @@ from time import monotonic
 from traceback import extract_tb
 from urllib.parse import quote, quote_plus, urlsplit
 
+from playwright.sync_api import APIRequestContext
 from PySide6.QtCore import QThread, QTimer, Signal, Slot
 
 from web_parser.browser_access import (
@@ -175,6 +176,7 @@ class BrowserWalkThread(QThread):
             with ExitStack() as resources:
                 browsers: dict[int, BrowserPageAccess] = {}
                 image_stores: dict[int, ImageStore] = {}
+                direct_photo_request: APIRequestContext | None = None
                 pending_image_retries: list[tuple[int, str, str, str, ImageBatch]] = []
                 wildberries_clients: dict[int, WildberriesClient] = {}
                 browser_interruptions: dict[int, str] = {}
@@ -183,6 +185,14 @@ class BrowserWalkThread(QThread):
                     for marketplace, candidates in self.proxy_routes.candidates.items()
                 }
                 stopped_marketplaces: set[str] = set()
+
+                def get_direct_photo_request() -> APIRequestContext:
+                    nonlocal direct_photo_request
+                    if direct_photo_request is None:
+                        browser = next(iter(browsers.values()))
+                        direct_photo_request = browser.playwright.request.new_context()
+                        resources.callback(direct_photo_request.dispose)
+                    return direct_photo_request
 
                 def open_browser(route: int) -> BrowserPageAccess:
                     if route not in browsers:
@@ -424,9 +434,13 @@ class BrowserWalkThread(QThread):
                     stage = f"{retry_marketplace}, товар {retry_product_id}, повторная загрузка фото"
                     self._mark_progress(stage)
                     layout_context = (retry_product_id, retry_marketplace, referer)
+                    direct_provider = (
+                        get_direct_photo_request if photo_route and retry_marketplace == "Яндекс Маркет" else None
+                    )
                     try:
                         completed_batch = image_stores[photo_route].retry_network_failures(
                             self.site, retry_product_id, retry_marketplace, original_batch, referer,
+                            direct_request_provider=direct_provider,
                         )
                     except ImageDownloadCancelled:
                         self.cancelled = True

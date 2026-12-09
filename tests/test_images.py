@@ -186,6 +186,37 @@ class ImageStoreTests(unittest.TestCase):
         )
         self.assertEqual(completed.failed, (batch.failed[1],))
 
+    def test_deferred_yandex_retry_uses_direct_request_only_after_timeout_without_response(self):
+        slow_url = YANDEX_IMAGE + "?photo=2"
+        forbidden_url = YANDEX_IMAGE + "?photo=3"
+        referer = "https://market.yandex.ru/search?text=rope"
+        timeout = PlaywrightError("APIRequestContext.get: Timeout 20000ms exceeded.")
+        slow_response = PlaywrightError(f"{timeout}\nCall log:\n  - ← 200 OK")
+        self.request.get.side_effect = [
+            timeout, timeout, timeout,
+            slow_response, timeout, timeout,
+            response(forbidden_url, b"", status=403),
+            response(slow_url, JPEG),
+        ]
+        direct = Mock()
+        direct.get.return_value = response(YANDEX_IMAGE, AVIF)
+        batch = self.store.save_products(
+            "sail-master.ru", "1473", "Яндекс Маркет",
+            [Product(YANDEX_IMAGE), Product(slow_url), Product(forbidden_url)], referer,
+        )
+
+        completed = self.store.retry_network_failures(
+            "sail-master.ru", "1473", "Яндекс Маркет", batch, referer, direct_request_provider=lambda: direct,
+        )
+
+        direct.get.assert_called_once_with(YANDEX_IMAGE, headers={"Accept": "image/*"}, timeout=45_000, max_redirects=0)
+        self.assertEqual(self.request.get.call_args.args[0], slow_url)
+        self.assertEqual(self.request.get.call_count, 8)
+        self.assertEqual(
+            [(image.position, image.path.read_bytes()) for image in completed.saved], [(1, AVIF), (2, JPEG)],
+        )
+        self.assertEqual(completed.failed, (batch.failed[2],))
+
     def test_closed_request_context_stops_batch_without_retries_or_fallback(self):
         fallback = Mock()
         sleep = Mock()

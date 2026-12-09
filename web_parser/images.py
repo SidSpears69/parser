@@ -14,6 +14,7 @@ from typing import Protocol
 from urllib.parse import quote, urlsplit
 
 from playwright.sync_api import APIRequestContext, Error as PlaywrightError
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 from web_parser.config import SITES
 from web_parser.network_errors import browser_interruption_reason, request_failure_reason
@@ -25,6 +26,8 @@ _MAX_IMAGE_BYTES = 30 * 1024 * 1024
 _REQUEST_TIMEOUT_MS = 20_000
 _DEFERRED_RETRY_TIMEOUT_MS = 45_000
 _ATTEMPTS = 3
+_TIMEOUT_ERROR = re.compile(r"\b(?:timeout \d+ms exceeded|ETIMEDOUT)\b", re.IGNORECASE)
+_HTTP_RESPONSE_LOG = re.compile(r"^[ \t]*(?:-[ \t]*)?←[ \t]+\d{3}\b", re.MULTILINE)
 _REFERER_SAFE = ":/?#[]@!$&'()*+,;=%-._~"
 _MARKETPLACES = {
     "Ozon": "ozon",
@@ -53,9 +56,10 @@ class ImageRequestContextClosed(ImageDownloadError):
 class _ImageRequestFailed(ImageDownloadError):
     """The photo request exhausted its HTTP and network attempts."""
 
-    def __init__(self, message: str, *, network_error: bool) -> None:
+    def __init__(self, message: str, *, network_error: bool, timed_out_without_response: bool) -> None:
         super().__init__(message)
         self.network_error = network_error
+        self.timed_out_without_response = timed_out_without_response
 
 
 class ProductWithImage(Protocol):
@@ -78,6 +82,7 @@ class ImageFailure:
     source_url: str
     reason: str
     network_error: bool = False
+    timed_out_without_response: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -152,8 +157,14 @@ class ImageStore:
 
     def _download(
         self, url: str, marketplace: str, referer: str, *, attempts: int, timeout_ms: int, allow_fallback: bool,
+        direct_request_provider: Callable[[], APIRequestContext] | None = None,
     ) -> tuple[bytes, str]:
         _check_image_url(url, marketplace)
+        if direct_request_provider is not None:
+            return self._download_from(
+                direct_request_provider, url, marketplace, "", attempts=attempts, timeout_ms=timeout_ms,
+                max_redirects=0,
+            )
         try:
             return self._download_from(
                 self._request_provider, url, marketplace, referer, attempts=attempts, timeout_ms=timeout_ms,
@@ -176,19 +187,25 @@ class ImageStore:
 
     def _download_from(
         self, request_provider: Callable[[], APIRequestContext],
-        url: str, marketplace: str, referer: str, *, attempts: int, timeout_ms: int,
+        url: str, marketplace: str, referer: str, *, attempts: int, timeout_ms: int, max_redirects: int = 3,
     ) -> tuple[bytes, str]:
         last_problem = "Не удалось загрузить фото."
+        headers = {"Accept": "image/*"}
+        if referer:
+            headers["Referer"] = quote(referer, safe=_REFERER_SAFE)
         network_error = False
+        received_response = False
+        timed_out = False
         for attempt in range(attempts):
             self._check_cancelled()
             network_error = False
+            timed_out = False
             response = None
             try:
                 response = request_provider().get(
-                    url, headers={"Accept": "image/*", "Referer": quote(referer, safe=_REFERER_SAFE)},
-                    timeout=timeout_ms, max_redirects=3,
+                    url, headers=headers, timeout=timeout_ms, max_redirects=max_redirects,
                 )
+                received_response = True
                 _check_image_url(response.url, marketplace)
                 if not response.ok:
                     last_problem = f"Сервер фото вернул HTTP {response.status}."
@@ -217,6 +234,12 @@ class ImageStore:
                     self._check_cancelled()
                     raise ImageRequestContextClosed("Браузер или его контекст закрыт при загрузке фото.") from error
                 network_error = True
+                message = str(error)
+                received_response = received_response or _HTTP_RESPONSE_LOG.search(message) is not None
+                timed_out = (
+                    isinstance(error, PlaywrightTimeoutError)
+                    or _TIMEOUT_ERROR.search(message.partition("\n")[0]) is not None
+                )
                 last_problem = f"Не удалось загрузить фото по сети: {request_failure_reason(error)}."
             finally:
                 if response is not None:
@@ -226,7 +249,9 @@ class ImageStore:
                         pass
             if attempt + 1 < attempts:
                 self._sleep(1)
-        raise _ImageRequestFailed(last_problem, network_error=network_error)
+        raise _ImageRequestFailed(
+            last_problem, network_error=network_error, timed_out_without_response=timed_out and not received_response,
+        )
 
     @staticmethod
     def _save(path: Path, payload: bytes) -> None:
@@ -260,22 +285,37 @@ class ImageStore:
 
     def retry_network_failures(
         self, site: str, product_id: str, marketplace: str, batch: ImageBatch, referer: str,
+        *, direct_request_provider: Callable[[], APIRequestContext] | None = None,
     ) -> ImageBatch:
-        """Give failed network requests one more chance on this route."""
-        photos = ((failure.position, failure.source_url) for failure in batch.failed if failure.network_error)
-        retried = self._save_images(
-            site, product_id, marketplace, photos, referer,
-            attempts=1, timeout_ms=_DEFERRED_RETRY_TIMEOUT_MS, allow_fallback=False,
-        )
-        remaining = (failure for failure in batch.failed if not failure.network_error)
+        """Retry timed-out public CDN downloads directly when a provider is available."""
+        saved = list(batch.saved)
+        remaining: list[ImageFailure] = []
+        for failure in batch.failed:
+            if not failure.network_error:
+                remaining.append(failure)
+                continue
+            direct = direct_request_provider if failure.timed_out_without_response else None
+            retried = self._save_images(
+                site, product_id, marketplace, ((failure.position, failure.source_url),), referer,
+                attempts=1, timeout_ms=_DEFERRED_RETRY_TIMEOUT_MS, allow_fallback=False, direct_request_provider=direct,
+            )
+            saved.extend(retried.saved)
+            for retry_error in retried.failed:
+                if direct is not None:
+                    retry_error = ImageFailure(
+                        failure.position, failure.source_url,
+                        f"{failure.reason} Напрямую: {retry_error.reason}", network_error=True,
+                    )
+                remaining.append(retry_error)
         return ImageBatch(
-            tuple(sorted((*batch.saved, *retried.saved), key=lambda image: image.position)),
-            tuple(sorted((*remaining, *retried.failed), key=lambda failure: failure.position)),
+            tuple(sorted(saved, key=lambda image: image.position)),
+            tuple(sorted(remaining, key=lambda image_failure: image_failure.position)),
         )
 
     def _save_images(
         self, site: str, product_id: str, marketplace: str, photos: Iterable[tuple[int, str]],
         referer: str, *, attempts: int, timeout_ms: int = _REQUEST_TIMEOUT_MS, allow_fallback: bool = True,
+        direct_request_provider: Callable[[], APIRequestContext] | None = None,
     ) -> ImageBatch:
         if site not in SITES or marketplace not in _MARKETPLACES or not product_id:
             raise ValueError("Неизвестный сайт, маркетплейс или ID товара.")
@@ -287,6 +327,7 @@ class ImageStore:
             try:
                 payload, extension = self._download(
                     url, marketplace, referer, attempts=attempts, timeout_ms=timeout_ms, allow_fallback=allow_fallback,
+                    direct_request_provider=direct_request_provider,
                 )
                 path = folder / f"{position}{extension}"
                 self._check_cancelled()
@@ -295,7 +336,8 @@ class ImageStore:
                 raise
             except ImageDownloadError as error:
                 network_error = isinstance(error, _ImageRequestFailed) and error.network_error
-                failed.append(ImageFailure(position, url, str(error), network_error=network_error))
+                timed_out = isinstance(error, _ImageRequestFailed) and error.timed_out_without_response
+                failed.append(ImageFailure(position, url, str(error), network_error, timed_out))
             else:
                 saved.append(SavedImage(
                     product_id, marketplace, position, url, path, len(payload),

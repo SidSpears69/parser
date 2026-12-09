@@ -156,9 +156,12 @@ class FTPPageTests(UiTestCase):
         self._assert_ftp_skipped(upload)
 
     def test_ftp_receives_photo_recovered_by_deferred_retry(self):
+        self.window.proxy_editor.slots[0][0].setText("http://proxy.example:8080")
         marketplace = "Яндекс Маркет"
         image_url = "https://avatars.mds.yandex.net/get-mpic/123/photo/orig"
-        incomplete = ImageBatch((), (ImageFailure(1, image_url, "Сетевой сбой", network_error=True),))
+        incomplete = ImageBatch((), (ImageFailure(
+            1, image_url, "Сетевой сбой", network_error=True, timed_out_without_response=True,
+        ),))
         photo = SavedImage("1473", marketplace, 1, image_url, Path("photo.jpg"), 10)
         empty = ImageBatch((), ())
         with patch("web_parser.ui.workers.ImageStore", autospec=ImageStore) as store_class:
@@ -167,9 +170,10 @@ class FTPPageTests(UiTestCase):
             store.retry_network_failures.return_value = ImageBatch((photo,), ())
             upload = self._walk(lambda *_args, **_kwargs: FTPExportResult("/exports/processed_products.json", 1, 1))
 
-        store.retry_network_failures.assert_called_once_with(
-            SITES[0], "1473", marketplace, incomplete, "https://market.example/search",
-        )
+        store.retry_network_failures.assert_called_once()
+        call = store.retry_network_failures.call_args
+        self.assertEqual(call.args, (SITES[0], "1473", marketplace, incomplete, "https://market.example/search"))
+        self.assertTrue(callable(call.kwargs["direct_request_provider"]))
         upload.assert_called_once()
         self.assertEqual(upload.call_args.args[3][("1473", marketplace)], (photo,))
         self.assertNotIn("Сетевой сбой", self.page.log.editor.toPlainText())
